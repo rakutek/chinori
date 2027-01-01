@@ -1,0 +1,178 @@
+/// The double array: a node `n` has a child for the code `c` if `check[base[n] + c] == n`.
+namespace chinori_build
+
+priv const FREE: u32 = chinori.format.FREE
+/// The word that ends at a node is its child for this code, which no character has.
+priv const END: u64 = 0
+
+priv struct Units {
+    base: Vec<i32>
+    check: Vec<u32>
+    /// The next free unit after a free one. Full units link on too, and are skipped.
+    next: Vec<u32>
+    first: u64
+}
+
+priv struct Key { codes: Vec<u16>, entry: u32 }
+
+/// `Codes`, `Units`, the order of the entries, and `Spellings`. Entries with the same spelling stay in theirs.
+priv fn compile_trie(entries: [Entry], is_sudachi: bool) -> (Vec<u8>, Vec<u8>, Vec<u32>, Vec<u8>) {
+    let code_of = frequent_first(entries)
+    let keys: Vec<Key> = []
+    for i in 0..entries.len {
+        let codes: Vec<u16> = []
+        for c in utf16(entries[i].surface) { codes.push(code_of[c.to_u64()]) }
+        keys.push(Key { codes, entry: i.to_u32() })
+    }
+    keys.sort_unstable_by() { a, b => compare(a, b) }
+    let order: Vec<u32> = []
+    for k in keys { order.push(k.entry) }
+
+    let u = Units { base: [], check: [], next: [], first: 1 }
+    u.grow(0x20000)
+    if keys.len() > 0 { place(mut u, keys) }
+    let size = u.check.len()
+    while size > 1 && u.check[size - 1] == FREE { size -= 1 }
+    let units: Vec<u8> = Vec.with_capacity(size * 8)
+    for i in 0..size {
+        units.push_u32_le(u.base[i].to_u32())
+        units.push_u32_le(u.check[i])
+    }
+    let codes: Vec<u8> = []
+    for c in 0..code_of.len() {
+        // Text never has the T of TEL itself, only ℡: a T in it is a t.
+        codes.push_u16_le(code_of[if is_sudachi { fold(c.to_u32()).to_u64() } else { c }])
+    }
+    let spellings: Vec<u8> = []
+    let pairs: Vec<u8> = []
+    let count: u32 = 0
+    if is_sudachi {
+        for (c, spelling) in spellings_of() {
+            spellings.push_u16_le(c.to_u16())
+            spellings.push_u16_le((pairs.len() / 4).to_u16())
+            count += 1
+            for s in spelling {
+                pairs.push_u16_le(s.to_u16())
+                pairs.push_u16_le(code_of[s.to_u64()])
+            }
+            codes.put_u16_le(c.to_u64() * 2, 0)
+        }
+    }
+    spellings.push_u16_le(0xFFFF)
+    spellings.push_u16_le((pairs.len() / 4).to_u16())
+    spellings.push_bytes(pairs)
+    let counted: Vec<u8> = []
+    counted.push_u32_le(count)
+    counted.push_bytes(spellings)
+    (codes, units, order, counted)
+}
+
+/// The characters, those past the BMP as the two halves UTF-16 makes of them.
+priv fn utf16(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in scalars(s) {
+        if c > 0xFFFF {
+            out.push(0xD7C0 + (c >> 10))
+            out.push(0xDC00 | c & 0x3FF)
+        } else { out.push(c) }
+    }
+    out
+}
+
+/// A code from 1 on for each character, the frequent ones first: that keeps the array dense.
+priv fn frequent_first(entries: [Entry]) -> Vec<u16> {
+    let counts: Vec<u64> = Vec.filled(0x10000, 0u64)
+    for e in entries { for c in utf16(e.surface) { counts[c.to_u64()] += 1 } }
+    let order: Vec<u64> = []
+    for c in 0..counts.len() { if counts[c] > 0 { order.push(c) } }
+    order.sort_unstable_by() { a, b => if counts[a] != counts[b] { counts[b].cmp(counts[a]) } else { a.cmp(b) } }
+    let out: Vec<u16> = Vec.filled(0x10000, 0u16)
+    for i in 0..order.len() { out[order[i]] = (i + 1).to_u16() }
+    out
+}
+
+priv fn compare(a: Key, b: Key) -> std.Ordering {
+    let n = std.num.min(a.codes.len(), b.codes.len())
+    for i in 0..n { if a.codes[i] != b.codes[i] { return a.codes[i].cmp(b.codes[i]) } }
+    if a.codes.len() != b.codes.len() { return a.codes.len().cmp(b.codes.len()) }
+    a.entry.cmp(b.entry)
+}
+
+priv fn Units.grow(mut u: Units, by: u64) {
+    for _ in 0..by {
+        u.base.push(0)
+        u.check.push(FREE)
+        u.next.push(u.next.len().to_u32() + 1)
+    }
+}
+
+/// The first free unit from `at` on.
+priv fn Units.free(mut u: Units, from: u64) -> u64 {
+    let at = from
+    loop {
+        if at >= u.check.len() { u.grow(0x20000) }
+        if u.check[at] == FREE { return at }
+        at = u.next[at].to_u64()
+    }
+}
+
+@derive(Copy)
+priv struct Node { unit: u64, from: u64, to: u64, depth: u64 }
+
+priv fn place(mut u: Units, keys: [Key]) {
+    // The root is no one's child, and no base points below 1.
+    u.check[0] = FREE - 1
+    let todo: Vec<Node> = [Node { unit: 0, from: 0, to: keys.len, depth: 0 }]
+    while todo.len() > 0 {
+        let n = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        // The codes that follow, and where the keys with each begin.
+        let codes: Vec<u64> = []
+        let starts: Vec<u64> = []
+        let i = n.from
+        while i < n.to {
+            let c = if keys[i].codes.len() == n.depth { END } else { keys[i].codes[n.depth].to_u64() }
+            if codes.len() == 0 || codes[codes.len() - 1] != c {
+                codes.push(c)
+                starts.push(i)
+            }
+            i += 1
+        }
+        if codes.len() == 1 && codes[0] == END {
+            u.base[n.unit] = -(n.from.to_i32()) - 1
+            continue
+        }
+        starts.push(n.to)
+        let base = find_base(mut u, codes)
+        u.base[n.unit] = base.to_i32()
+        for k in 0..codes.len() {
+            let child = base + codes[k]
+            u.check[child] = n.unit.to_u32()
+            if codes[k] == END { u.base[child] = -(starts[k].to_i32()) - 1 } else {
+                todo.push(Node { unit: child, from: starts[k], to: starts[k + 1], depth: n.depth + 1 })
+            }
+        }
+    }
+}
+
+/// The least base, near enough, with every child's unit free.
+priv fn find_base(mut u: Units, codes: [u64]) -> u64 {
+    u.first = u.free(u.first)
+    let at = u.first
+    let tries: u64 = 0
+    loop {
+        at = u.free(at)
+        if at > codes[0] {
+            let base = at - codes[0]
+            while base + codes[codes.len - 1] >= u.check.len() { u.grow(0x20000) }
+            let fits = for c in codes { if u.check[base + c] != FREE { break false } } else { true }
+            if fits {
+                // Give up on the start of the array once it's nearly full.
+                if tries > 2000 { u.first = at }
+                return base
+            }
+        }
+        tries += 1
+        at += 1
+    }
+}

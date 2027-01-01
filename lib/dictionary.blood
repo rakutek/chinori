@@ -1,0 +1,65 @@
+/// Japanese morphological analysis. Read a dictionary, then split text with it:
+///
+///     let d = chinori.Dictionary.from_bytes(std.sys.Fs.read("ipadic.chinori")?)?
+///     for m in d.analyze("東京に住む", .{}) { std.sys.Stdio.write_out("${m.surface} ${m.reading ?? ""}\n")? }
+namespace chinori
+
+/// The bytes aren't a dictionary this version can read.
+@derive(Copy, Eq, Show)
+pub enum BadDictionary { NotADictionary, Truncated, Corrupt }
+
+/// A dictionary in memory. It doesn't change while it's used, so threads can share it.
+pub struct Dictionary {
+    priv data: Vec<u8>
+    priv at: [u64; 13]
+    priv sizes: [u64; 13]
+    priv width: u64
+    priv own: Vec<Own>
+    priv own_trie: OwnTrie
+}
+
+/// Reads a dictionary made by `chinori_build`. One that is damaged, or made to do harm, is `.Corrupt`:
+/// once read it can't make a call fail. It can still name words wrongly, or so many that the search
+/// takes very long, so take dictionaries only from people you trust.
+pub fn Dictionary.from_bytes(move data: Vec<u8>) -> Dictionary fails { BadDictionary } {
+    let head = format.HASHED_FROM + format.SECTIONS * 8
+    if data.len() < 8 || data.view_of()[0..8] != format.MAGIC { fail .NotADictionary }
+    if data.len() < head || std.bytes.load_u64_le(data, 8) != data.len() { fail .Truncated }
+    let h = std.hash.Xxh64.new(0)
+    h.update(data.view_of()[format.HASHED_FROM..])
+    if h.finish() != std.bytes.load_u64_le(data, 16) { fail .Corrupt }
+    let at: [u64; 13] = [0; 13]
+    let sizes: [u64; 13] = [0; 13]
+    for i in 0..format.SECTIONS {
+        at[i] = std.bytes.load_u32_le(data, format.HASHED_FROM + i * 8).to_u64()
+        sizes[i] = std.bytes.load_u32_le(data, format.HASHED_FROM + i * 8 + 4).to_u64()
+        if at[i] + sizes[i] > data.len() { fail .Corrupt }
+    }
+    let m = at[format.Section.Matrix.index()]
+    if sizes[format.Section.Matrix.index()] < 4 { fail .Corrupt }
+    let width = std.bytes.load_u32_le(data, m).to_u64()
+    // `LAST` takes a bit of the left ids, and 0 is the one of the start and the end.
+    if width == 0 || width > 0x7FFF || sizes[format.Section.Matrix.index()] != 4 + width * width * 2 { fail .Corrupt }
+    let d = Dictionary { data: move data, at, sizes, width, own: [], own_trie: empty_trie() }
+    if !is_sound(d) { fail .Corrupt }
+    d
+}
+
+priv fn section(d: Dictionary, s: format.Section) -> [u8] {
+    let i = s.index()
+    d.data.view_of()[d.at[i]..d.at[i] + d.sizes[i]]
+}
+
+/// The licence of the dictionary's data, after a sentence that says it was converted. It has to go
+/// wherever the dictionary goes.
+pub fn Dictionary.notice(d: Dictionary) -> str { std.text.from_utf8_lossy(section(d, .Notice)) }
+
+priv fn part(d: Dictionary, i: u64) -> str {
+    let s = section(d, .Parts)
+    let n = std.bytes.load_u32_le(s, 0).to_u64()
+    let offsets = 4 + n * 4
+    let text = offsets + (n + 1) * 4
+    let from = std.bytes.load_u32_le(s, offsets + i * 4).to_u64()
+    let to = std.bytes.load_u32_le(s, offsets + i * 4 + 4).to_u64()
+    std.text.from_utf8_lossy(s[text + from..text + to])
+}

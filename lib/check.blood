@@ -1,0 +1,163 @@
+/// Whether what a dictionary file says about itself holds together. The search trusts every number
+/// in it, so each is looked at once, when the file is read.
+namespace chinori
+
+/// Whether nothing that reads `d` can go past the end of a section, or not stop. It's no promise that
+/// the words make sense.
+priv fn is_sound(d: Dictionary) -> bool {
+    has_sound_kinds(d) && has_sound_parts(d) && has_sound_words(d) && has_sound_units(d) && has_sound_spellings(d) && has_sound_info(d)
+}
+
+/// `Codes`, `Kinds`, `KindTable` and `Categories`.
+priv fn has_sound_kinds(d: Dictionary) -> bool {
+    let kinds = section(d, .Kinds)
+    let table = section(d, .KindTable)
+    let categories = section(d, .Categories)
+    if section(d, .Codes).len != 0x20000 || kinds.len != 0x10000 { return false }
+    if table.len == 0 || table.len % 8 != 0 || categories.len % 8 != 0 { return false }
+    for k in kinds { if k.to_u64() * 8 >= table.len { return false } }
+    let count = categories.len / 8
+    for i in 0..table.len / 8 {
+        let category = std.bytes.load_u32_le(table, i * 8)
+        // The first kind is also for characters that no guess may start at.
+        if i == 0 && category & format.NO_START != 0 || (category & ~format.NO_START).to_u64() >= count { return false }
+        // Without a category a run of characters would never end.
+        if !are_categories(std.bytes.load_u32_le(table, i * 8 + 4), count) { return false }
+    }
+    let unknowns = section(d, .Unknowns).len / format.WORD
+    for i in 0..count {
+        let first = std.bytes.load_u16_le(categories, i * 8 + 4).to_u64()
+        if first + std.bytes.load_u16_le(categories, i * 8 + 6).to_u64() > unknowns { return false }
+    }
+    true
+}
+
+/// Whether `set` has some of the first `count` categories and no others.
+priv fn are_categories(set: u32, count: u64) -> bool { set != 0 && 31 - set.leading_zeros().to_u64() < count }
+
+priv fn part_count(d: Dictionary) -> u64 { std.bytes.load_u32_le(section(d, .Parts), 0).to_u64() }
+
+priv fn has_sound_parts(d: Dictionary) -> bool {
+    let s = section(d, .Parts)
+    if s.len < 8 { return false }
+    let n = part_count(d)
+    // A word's is a u16.
+    if n > 0x10000 || s.len < 8 + n * 8 { return false }
+    for i in 0..n * 2 { if std.bytes.load_u16_le(s, 4 + i * 2).to_u64() >= d.width { return false } }
+    let text = s.len - (8 + n * 8)
+    let from: u32 = 0
+    for i in 0..n + 1 {
+        let to = std.bytes.load_u32_le(s, 4 + n * 4 + i * 4)
+        if to < from || to.to_u64() > text { return false }
+        from = to
+    }
+    true
+}
+
+/// `Words`, `Unknowns` and `Features`.
+priv fn has_sound_words(d: Dictionary) -> bool {
+    let words = section(d, .Words)
+    let features = section(d, .Features)
+    if !have_sound_ids(d, words) || !have_sound_ids(d, section(d, .Unknowns)) { return false }
+    let count = words.len / format.WORD
+    // Most words come after one with the same feature or just before it, so this skips few.
+    let known: u32 = 0
+    for i in 0..count {
+        let at = std.bytes.load_u32_le(words, i * format.WORD + 8)
+        if i > 0 && at == known { continue }
+        if at.to_u64() >= features.len || !is_sound_feature(features[at.to_u64()..], count) { return false }
+        known = at
+    }
+    true
+}
+
+priv fn have_sound_ids(d: Dictionary, words: [u8]) -> bool {
+    if words.len % format.WORD != 0 { return false }
+    let parts = part_count(d)
+    for i in 0..words.len / format.WORD {
+        let at = i * format.WORD
+        if (std.bytes.load_u16_le(words, at) & ~format.LAST).to_u64() >= d.width { return false }
+        if std.bytes.load_u16_le(words, at + 2).to_u64() >= d.width || std.bytes.load_u16_le(words, at + 6).to_u64() >= parts { return false }
+    }
+    true
+}
+
+/// Whether the feature that `f` starts with ends inside it, and its parts are among `words` words.
+priv fn is_sound_feature(f: [u8], words: u64) -> bool {
+    let flags = f[0]
+    let forms: u64 = 1
+    if flags & format.BASE_IS_SURFACE == 0 { forms += 1 }
+    if flags & format.SAME_SOUND == 0 { forms += 1 }
+    if flags & format.NORMAL != 0 { forms += 1 }
+    let at: u64 = 1
+    for _ in 0..forms {
+        if at >= f.len || f[at] == 255 && at + 3 > f.len { return false }
+        let (_, end) = form(f, at)
+        if end > f.len { return false }
+        at = end
+    }
+    let lists = if flags & format.MIDDLE != 0 { 2u64 } else if flags & (format.SPLIT | format.MIDDLE_IS_SPLIT) != 0 { 1u64 } else { 0u64 }
+    for _ in 0..lists {
+        if at >= f.len { return false }
+        let end = at + 1 + f[at].to_u64() * 5
+        if end > f.len { return false }
+        at += 1
+        while at < end {
+            if std.bytes.load_u32_le(f, at + 1).to_u64() >= words { return false }
+            at += 5
+        }
+    }
+    true
+}
+
+/// The trie.
+priv fn has_sound_units(d: Dictionary) -> bool {
+    let units = section(d, .Units)
+    let words = section(d, .Words)
+    if units.len < 8 || units.len % 8 != 0 || std.bytes.load_i32_le(units, 0) < 0 { return false }
+    // A leaf's words go on up to one with `LAST`.
+    let ended = words.len / format.WORD
+    while ended > 0 && std.bytes.load_u16_le(words, (ended - 1) * format.WORD) & format.LAST == 0 { ended -= 1 }
+    let count = units.len / 8
+    for i in 0..count {
+        let base = std.bytes.load_i32_le(units, i * 8)
+        if base < 0 {
+            if (-(base + 1)).to_u64() >= ended { return false }
+            continue
+        }
+        let end = base.to_u64()
+        if end >= count { return false }
+        // What ends here is a leaf.
+        if std.bytes.load_u32_le(units, end * 8 + 4).to_u64() == i && std.bytes.load_i32_le(units, end * 8) >= 0 { return false }
+    }
+    true
+}
+
+priv fn has_sound_spellings(d: Dictionary) -> bool {
+    let s = section(d, .Spellings)
+    if s.len < 8 { return false }
+    let n = std.bytes.load_u32_le(s, 0).to_u64()
+    // Each is a different u16.
+    if n > 0x10000 || s.len < 8 + n * 4 { return false }
+    let pairs = (s.len - (8 + n * 4)) / 4
+    let from: u16 = 0
+    for i in 0..n + 1 {
+        let to = std.bytes.load_u16_le(s, 6 + i * 4)
+        if to < from || to.to_u64() > pairs { return false }
+        from = to
+    }
+    for i in 0..pairs {
+        let c = std.bytes.load_u16_le(s, 8 + n * 4 + i * 4)
+        // Half a character can't be in a `str`.
+        if c >= 0xD800 && c < 0xE000 { return false }
+    }
+    true
+}
+
+priv fn has_sound_info(d: Dictionary) -> bool {
+    let s = section(d, .Info)
+    if s.len < 20 { return false }
+    let parts = part_count(d)
+    std.bytes.load_u32_le(s, 0) & format.HAS_JOINS == 0
+        || std.bytes.load_u16_le(s, 16).to_u64() < parts && std.bytes.load_u16_le(s, 18).to_u64() < parts
+}

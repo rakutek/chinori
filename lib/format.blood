@@ -1,0 +1,100 @@
+/// The dictionary file. Everything is little-endian:
+///
+///     0   "CHINORI4"
+///     8   u64 length of the file
+///     16  u64 XXH64 of everything from byte 24 on
+///     24  (u32 offset, u32 length) for each section, in the order of `Section`
+///
+/// The sections:
+/// - `Codes`: a u16 for each character of the BMP, its code in the trie, or 0 if no word has it.
+/// - `Kinds`: a u8 for each character of the BMP, an index into `KindTable`.
+/// - `KindTable`: u32 main category, with `NO_START` if no guess may start here, u32 set of categories
+///   as bits.
+/// - `Categories`: u8 flags (1 always invoke, 2 group), u8 longest run, u16 zero, u16 first and
+///   u16 count in `Unknowns`.
+/// - `Unknowns` and `Words`: u16 left context id (`LAST` marks the last word with this spelling),
+///   u16 right context id, i16 cost, u16 part of speech, u32 offset in `Features`. After the words
+///   of the trie come those that are only parts of others.
+/// - `Units`: the trie as a double array, i32 base and u32 check. A base below 0 is a leaf, whose
+///   first word is `-base - 1`.
+/// - `Features`: see `Feature`.
+/// - `Parts`: u32 count; for each part of speech the u16 left and right context ids that most of its
+///   words have; then count + 1 u32 offsets into the text that follows.
+/// - `Matrix`: u32 size, then an i16 for each pair: the left id of the word after, times the size,
+///   plus the right id of the word before.
+/// - `Notice`: that the dictionary was converted, and its licence.
+/// - `Info`: u32 flags: 1 if words say how to split them, 2 if numerals and katakana are to be joined.
+///   Then the sets of categories this takes, as in `KindTable`: u32 of katakana, u32 of numerals, and
+///   u32 of the letters that words can't divide. Then the parts of speech of what it makes: u16 a
+///   noun, for katakana, and u16 a numeral.
+/// - `Spellings`: characters that words spell another way, such as 株式会社 for ㍿. u32 count; for each
+///   and once more at the end a u16 character, in order, and a u16 number of the first pair; then the
+///   pairs, a u16 character and a u16 its code in the trie. Only `Codes` has the simpler ones, such as
+///   a for Ａ.
+namespace chinori.format
+
+pub const MAGIC: [u8; 8] = b"CHINORI4"
+pub const HASHED_FROM: u64 = 24
+pub const SECTIONS: u64 = 13
+pub const LAST: u16 = 0x8000
+pub const FREE: u32 = 0xFFFF_FFFF
+
+/// The size of an entry of `Words` and `Unknowns`.
+pub const WORD: u64 = 12
+pub const HAS_SPLITS: u32 = 1
+pub const HAS_JOINS: u32 = 2
+pub const NO_START: u32 = 0x8000_0000
+
+pub const INVOKE: u8 = 1
+pub const GROUP: u8 = 2
+
+/// A feature is a flags byte, then the base form unless `BASE_IS_SURFACE`, the reading, the
+/// pronunciation unless `SAME_SOUND`, the normalized form if `NORMAL`, the parts if `SPLIT`,
+/// and the longer parts for `Mode.Middle` if `MIDDLE`; with `MIDDLE_IS_SPLIT` they are the same ones.
+/// A form is its length, one byte or 255 and a u16, and that many bytes: UTF-8, or with `KANA_*`
+/// one byte per katakana, its code point less 0x3000. The parts are a u8 count, and for each a u8
+/// number of characters and a u32 index in `Words`.
+pub const BASE_IS_SURFACE: u8 = 1
+pub const SAME_SOUND: u8 = 2
+pub const KANA_READING: u8 = 4
+pub const KANA_SOUND: u8 = 8
+pub const NORMAL: u8 = 16
+pub const SPLIT: u8 = 32
+pub const MIDDLE: u8 = 64
+pub const MIDDLE_IS_SPLIT: u8 = 128
+
+@derive(Copy, Eq, Show)
+pub enum Section { Codes, Kinds, KindTable, Categories, Unknowns, Units, Words, Features, Parts, Matrix, Notice, Info, Spellings }
+
+pub fn Section.index(s: Section) -> u64 {
+    match s {
+        .Codes => 0, .Kinds => 1, .KindTable => 2, .Categories => 3, .Unknowns => 4, .Units => 5,
+        .Words => 6, .Features => 7, .Parts => 8, .Matrix => 9, .Notice => 10, .Info => 11, .Spellings => 12,
+    }
+}
+
+/// Puts the sections, in the order of `Section`, into a file.
+pub fn assemble(sections: [Vec<u8>]) -> Vec<u8> requires sections.len == SECTIONS {
+    let out: Vec<u8> = []
+    out.push_bytes(MAGIC)
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    let at = HASHED_FROM + SECTIONS * 8
+    for s in sections {
+        out.push_u32_le(at.to_u32())
+        out.push_u32_le(s.len().to_u32())
+        at += padded(s.len())
+    }
+    for s in sections {
+        out.push_bytes(s)
+        for _ in s.len()..padded(s.len()) { out.push(0) }
+    }
+    let size = out.len()
+    out.put_u64_le(8, size)
+    let h = std.hash.Xxh64.new(0)
+    h.update(out.view_of()[HASHED_FROM..])
+    out.put_u64_le(16, h.finish())
+    out
+}
+
+priv fn padded(n: u64) -> u64 { (n + 7) / 8 * 8 }

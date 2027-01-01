@@ -1,0 +1,6 @@
+/// Japanese morphological analysis: words, parts of speech, base forms and readings.
+Package {
+    name: "chinori"
+    version: "0.1.0"
+    caps: []
+}

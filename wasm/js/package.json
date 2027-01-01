@@ -1,0 +1,9 @@
+{
+  "name": "chinori",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "chinori.js",
+  "license": "MIT AND Apache-2.0 AND BSD-3-Clause AND Unicode-3.0",
+  "files": ["chinori.js", "chinori.wasm", "LICENSE", "THIRD_PARTY_NOTICES.md", "LICENSES"],
+  "scripts": { "prepack": "test -f chinori.wasm && cp -R ../../LICENSE ../../THIRD_PARTY_NOTICES.md ../../LICENSES ." }
+}

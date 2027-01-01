@@ -1,0 +1,8 @@
+/// The library as a WebAssembly module, for `chinori.js`.
+Package {
+    name: "chinori_wasm"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi { symbols: ["chinori_*"] }
+    deps: [Dep { name: "chinori", caps: [] }]
+}

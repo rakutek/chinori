@@ -1,0 +1,147 @@
+namespace chinori_cli
+
+priv const USAGE: str = "usage: chinori build <source directory> <dictionary>
+       chinori [-d <dictionary>] [-u <words>]... [-m | -s] [-w | -y] < text
+
+Splits each line of the text into words, and prints them as MeCab does.
+  -d  the dictionary; without it, the one CHINORI_DICTIONARY names
+  -u  your own words, a CSV with a surface, reading, part of speech and cost on each line; the
+      last two can be left out, and a part of speech goes in double quotes
+  -m  split the longest compounds, if the dictionary says where
+  -s  split all compounds, for a search index
+  -w  only the words, with spaces between them
+  -y  only the reading, in katakana
+"
+
+@derive(Copy)
+priv struct BadUsage {}
+
+priv struct BadWords { file: str, line: u64, reason: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run(std.os.args())?; 0 } catch {
+            BadUsage {} => { std.sys.Stdio.eprintln(USAGE); 2 },
+            std.sys.IoError { kind, path } => say("${path}: ${kind}"),
+            std.Malformed { .. } => say("not UTF-8"),
+            chinori_build.BadSource { file, line, reason } => say("${file}:${line}: ${reason}"),
+            BadWords { file, line, reason } => say("${file}:${line}: ${reason}"),
+            chinori.BadDictionary.NotADictionary => say("not a dictionary for this version of chinori"),
+            chinori.BadDictionary.Truncated | chinori.BadDictionary.Corrupt => say("the dictionary is damaged"),
+        }
+    }
+}
+
+priv fn say(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("chinori: ${message}")
+    1
+}
+
+priv fn run(words: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { BadUsage, BadWords, std.sys.IoError, std.Malformed, chinori_build.BadSource, chinori.BadDictionary } {
+    if words.len > 0 && words[0] == "build" {
+        if words.len != 3 { fail BadUsage {} }
+        return build(words[1], words[2])?
+    }
+    let path = std.sys.Env.var("CHINORI_DICTIONARY") ?? ""
+    let own: Vec<str> = []
+    let options = chinori.Options {}
+    let style = Style.Full
+    let i: u64 = 0
+    while i < words.len {
+        match words[i] {
+            "-d" if i + 1 < words.len => { i += 1; path = words[i].clone() },
+            "-u" if i + 1 < words.len => { i += 1; own.push(words[i].clone()) },
+            "-m" => { options.mode = .Middle },
+            "-s" => { options.mode = .Search },
+            "-w" => { style = .Words },
+            "-y" => { style = .Reading },
+            _ => { fail BadUsage {} },
+        }
+        i += 1
+    }
+    if path.is_empty() { fail BadUsage {} }
+    let d = chinori.Dictionary.from_bytes(std.sys.Fs.read(path)?)?
+    for file in own {
+        let csv = std.sys.Fs.read_text(file)?
+        d.add_words(csv) catch {
+            chinori.BadWord { line, reason } => { fail BadWords { file: file.clone(), line, reason } },
+        }
+    }
+    let text = std.sys.Stdio.read_all_bytes(1u64 << 32)?.to_str()?
+    std.sys.Stdio.write_out(split(d, text, options, style))?
+}
+
+priv fn build(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, chinori_build.BadSource } {
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(from)? { if e.name.ends_with(".csv") { names.push(e.name.clone()) } }
+    // SudachiDict's words name others by number, so the files have to come in its order.
+    names.sort_by() { a, b => if rank(a) != rank(b) { rank(a).cmp(rank(b)) } else { a.cmp(b) } }
+    let words: Vec<chinori_build.File> = []
+    for n in names { words.push(source(from, n)?) }
+    // SudachiDict has its terms in two files, one the text of the licence the other names.
+    let notice = ""
+    for n in ["COPYING", "LEGAL", "LICENSE-2.0.txt"] {
+        if std.sys.Fs.exists("${from}/${n}")? {
+            if !notice.is_empty() { notice.push("\n\n") }
+            notice.push(std.text.from_utf8_lossy(std.sys.Fs.read("${from}/${n}")?))
+        }
+    }
+    let bytes = chinori_build.compile(chinori_build.Sources {
+        words
+        matrix: source(from, "matrix.def")?
+        characters: source(from, "char.def")?
+        unknown: source(from, "unk.def")?
+        notice
+    })?
+    std.sys.Fs.write_atomic(to, bytes)?
+}
+
+priv fn rank(name: str) -> u64 {
+    match name { "small_lex.csv" => 0, "core_lex.csv" => 1, "notcore_lex.csv" => 2, _ => 3 }
+}
+
+priv fn source(from: str, name: str) -> chinori_build.File needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    chinori_build.File { name: name.clone(), text: std.sys.Fs.read_text("${from}/${name}")? }
+}
+
+@derive(Copy, Eq)
+priv enum Style { Full, Words, Reading }
+
+priv fn split(d: chinori.Dictionary, text: str, options: chinori.Options, style: Style) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(text.len * 4)
+    let lattice = chinori.Lattice.new()
+    let tokens: Vec<chinori.Token> = []
+    for line in std.text.lines_views(text) {
+        tokens.clear()
+        d.tokenize_into(line, options, mut lattice, mut tokens)
+        let first = true
+        for t in tokens {
+            let surface = line[t.start..t.end]
+            match style {
+                .Words => {
+                    if !first { out.push_byte(' ') }
+                    out.push_str(surface)
+                },
+                .Reading => out.push_str(d.reading(t, line) ?? surface.clone()),
+                .Full => {
+                    out.push_str(surface)
+                    out.push_byte('\t')
+                    out.push_str(d.part_of_speech(t))
+                    if t.origin is .Unknown { out.push_str(",*") } else {
+                        out.push_byte(',')
+                        out.push_str(d.base_form(t, line))
+                        out.push_byte(',')
+                        out.push_str(d.reading(t, line) ?? "*")
+                        out.push_byte(',')
+                        out.push_str(d.pronunciation(t, line) ?? "*")
+                    }
+                    out.push_byte('\n')
+                },
+            }
+            first = false
+        }
+        out.push_str(if style == .Full { "EOS\n" } else { "\n" })
+    }
+    out
+}

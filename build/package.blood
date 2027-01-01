@@ -1,0 +1,7 @@
+/// Compiles a dictionary in MeCab's source format, such as IPADIC, for `chinori`.
+Package {
+    name: "chinori_build"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "chinori", caps: [] }]
+}

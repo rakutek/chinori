@@ -1,0 +1,61 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Blood
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install MeCab and wasm-ld
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install mecab lld
+            echo "$(brew --prefix mecab)/libexec/mecab" >> "$GITHUB_PATH"
+          else
+            sudo apt-get update -q && sudo apt-get install -qy mecab mecab-utils lld
+            echo /usr/lib/mecab >> "$GITHUB_PATH"
+          fi
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      # The same test with many more dictionaries, which takes the speed of a release build.
+      - run: blood test "chinori_build.tests.never fails with a dictionary someone changed" --release --engine native --seeds 1:4000
+      - run: blood build chinori_cli.main --release -o bin/chinori
+      - run: python3 tests/cli.py bin/chinori
+      - name: Make the dictionaries
+        run: |
+          git init -q ipadic
+          git -C ipadic fetch -q --depth 1 https://github.com/lindera/mecab-ipadic fec4659e9001e2a7e6284566020fa9af40251756
+          git -C ipadic checkout -q FETCH_HEAD
+          bin/chinori build ipadic ipadic.chinori
+          mkdir mecab-dic
+          mecab-dict-index -d ipadic -o mecab-dic -f utf-8 -t utf-8
+          sed 's/EUC-JP/UTF-8/' ipadic/dicrc > mecab-dic/dicrc
+      - run: python3 tests/compare.py bin/chinori ipadic.chinori mecab-dic ipadic
+      # Only to see it, since these machines are not always as fast.
+      - run: python3 tests/speed.py bin/chinori ipadic.chinori README.ja.md mecab-dic
+      - run: blood build chinori_wasm.open --target wasm32-unknown-unknown --emit cdylib --release -o wasm/js/chinori.wasm
+      - run: node tests/wasm.mjs wasm/js/chinori.wasm ipadic.chinori ipadic
+      - name: The package has the licences
+        run: cd wasm/js && npm pack && tar -tzf chinori-*.tgz | sort | tee /dev/stderr | grep -cE '/(LICENSE|THIRD_PARTY_NOTICES.md|LICENSES/.*|chinori.js|chinori.wasm)$' | grep -qx 8
+      - name: The demo has the licences
+        run: |
+          wasm/demo/build.sh ipadic.chinori demo
+          test "$(ls demo | wc -l)" -eq 5
+          for f in LICENSE THIRD_PARTY_NOTICES.md LICENSES/*; do
+            python3 -c 'import sys; sys.exit(open(sys.argv[1]).read() not in open("demo/licenses.txt").read())' "$f"
+          done

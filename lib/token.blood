@@ -1,0 +1,199 @@
+namespace chinori
+
+/// Where a token comes from.
+@derive(Copy, Eq, Show)
+pub enum Origin {
+    /// The dictionary.
+    Known
+    /// A guess from the kind of its characters.
+    Unknown
+    /// `Dictionary.add_word`.
+    Own
+    /// Several numerals joined into one: see `Options.join`.
+    Number
+}
+
+/// A word in a text: `text[t.start..t.end]`. Ask the dictionary that found it for the rest.
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub start: u64
+    pub end: u64
+    pub origin: Origin
+    priv part: u16
+    priv word: u32
+}
+
+/// Everything about one word, as its own copy.
+@derive(Eq, Show)
+pub struct Morpheme {
+    pub surface: str
+    /// Six fields: four of the part of speech, the conjugation's type and its form.
+    /// `*` is an empty field.
+    pub part_of_speech: str
+    pub base_form: str
+    /// One spelling for all of a word's, if the dictionary has it: 付属 for 附属. Otherwise
+    /// `base_form`.
+    pub normalized_form: str
+    /// In katakana; `.None` for a word the dictionary doesn't have.
+    pub reading: Option<str>
+    pub pronunciation: Option<str>
+    pub origin: Origin
+}
+
+pub fn Dictionary.part_of_speech(d: Dictionary, t: Token) -> str { part(d, t.part.to_u64()) }
+
+/// The form a dictionary lists: 住む for 住ん. The surface itself if `t` is a guess.
+pub fn Dictionary.base_form(d: Dictionary, t: Token, text: str) -> str {
+    if t.origin is .Known {
+        let f = feature(d, t)
+        if f[0] & format.BASE_IS_SURFACE == 0 {
+            let (from, to) = form(f, 1)
+            return std.text.from_utf8_lossy(f[from..to])
+        }
+    }
+    if t.origin is .Known | .Number { return respell(d, text[t.start..t.end]) }
+    text[t.start..t.end].clone()
+}
+
+/// One spelling for all of a word's: 付属 for 附属. The base form if the dictionary has none. With
+/// SudachiDict it's digits for a number, 27 for 二十七 and 1000 for 1,000, and a guess at half width.
+pub fn Dictionary.normalized_form(d: Dictionary, t: Token, text: str) -> str {
+    let form = written(d, t, text)
+    if t.origin is .Own { return form }
+    let .Some(j) = joins(d) else { return form }
+    if t.part == j.numeral { number_in(form) ?? form } else { form }
+}
+
+/// `normalized_form` before numbers are made digits.
+priv fn written(d: Dictionary, t: Token, text: str) -> str {
+    if t.origin is .Known {
+        let f = feature(d, t)
+        if f[0] & format.NORMAL != 0 {
+            let (from, to) = form(f, normal_at(f))
+            return std.text.from_utf8_lossy(f[from..to])
+        }
+    }
+    if t.origin is .Unknown { return respell(d, text[t.start..t.end]) }
+    d.base_form(t, text)
+}
+
+/// How the word is written in katakana, such as トウキョウ. That of a number is its numerals' together.
+pub fn Dictionary.reading(d: Dictionary, t: Token, text: str) -> Option<str> {
+    match t.origin {
+        .Unknown => .None,
+        .Number => .Some(numerals_reading(d, respell(d, text[t.start..t.end]))),
+        .Own => .Some(d.own[t.word.to_u64()].word.reading.clone()),
+        .Known => {
+            let f = feature(d, t)
+            .Some(sound(f, reading_at(f), format.KANA_READING))
+        },
+    }
+}
+
+/// How the word is said, such as トーキョー. The reading, if the dictionary doesn't tell them apart.
+pub fn Dictionary.pronunciation(d: Dictionary, t: Token, text: str) -> Option<str> {
+    if t.origin is .Known {
+        let f = feature(d, t)
+        if f[0] & format.SAME_SOUND == 0 {
+            let (_, at) = form(f, reading_at(f))
+            return .Some(sound(f, at, format.KANA_SOUND))
+        }
+    }
+    d.reading(t, text)
+}
+
+priv fn numerals_reading(d: Dictionary, text: str) -> str {
+    let out = ""
+    for t in d.tokenize(text, .{ join: false }) { out.push(d.reading(t, text) ?? text[t.start..t.end].clone()) }
+    out
+}
+
+/// Splits `text` and looks everything up.
+pub fn Dictionary.analyze(d: Dictionary, text: str, options: Options) -> Vec<Morpheme> {
+    let out: Vec<Morpheme> = []
+    for t in d.tokenize(text, options) {
+        out.push(Morpheme {
+            surface: text[t.start..t.end].clone()
+            part_of_speech: d.part_of_speech(t)
+            base_form: d.base_form(t, text)
+            normalized_form: d.normalized_form(t, text)
+            reading: d.reading(t, text)
+            pronunciation: d.pronunciation(t, text)
+            origin: t.origin
+        })
+    }
+    out
+}
+
+/// The bytes from the word's feature on.
+priv fn feature(d: Dictionary, t: Token) -> [u8] {
+    let at = std.bytes.load_u32_le(section(d, .Words), t.word.to_u64() * format.WORD + 8).to_u64()
+    section(d, .Features)[at..]
+}
+
+/// Where the form at `at` begins and ends.
+priv fn form(f: [u8], at: u64) -> (u64, u64) {
+    if f[at] < 255 { return (at + 1, at + 1 + f[at].to_u64()) }
+    (at + 3, at + 3 + std.bytes.load_u16_le(f, at + 1).to_u64())
+}
+
+priv fn reading_at(f: [u8]) -> u64 {
+    if f[0] & format.BASE_IS_SURFACE != 0 { return 1 }
+    let (_, end) = form(f, 1)
+    end
+}
+
+priv fn normal_at(f: [u8]) -> u64 {
+    let (_, end) = form(f, reading_at(f))
+    if f[0] & format.SAME_SOUND != 0 { return end }
+    let (_, sound_end) = form(f, end)
+    sound_end
+}
+
+priv fn sound(f: [u8], at: u64, kana: u8) -> str {
+    let (from, to) = form(f, at)
+    if f[0] & kana == 0 { return std.text.from_utf8_lossy(f[from..to]) }
+    let out = ""
+    for b in f[from..to] { std.text.push_scalar(mut out, 0x3000 + b.to_u32()) }
+    out
+}
+
+/// Adds the parts of `t`, or `t` itself if it has none.
+priv fn push_parts(d: Dictionary, s: [u8], t: Token, mode: Mode, mut out: Vec<Token>) {
+    let f = if t.origin is .Known { feature(d, t) } else { [] }
+    let first = out.len()
+    let wanted = if mode == .Middle { format.MIDDLE | format.MIDDLE_IS_SPLIT } else { format.SPLIT }
+    if f.len == 0 || f[0] & wanted == 0 {
+        out.push(t)
+        return
+    }
+    let at = normal_at(f)
+    if f[0] & format.NORMAL != 0 {
+        let (_, end) = form(f, at)
+        at = end
+    }
+    if mode == .Middle && f[0] & format.MIDDLE != 0 { at += 1 + f[at].to_u64() * 5 }
+    let words = section(d, .Words)
+    let start = t.start
+    for i in 0..f[at].to_u64() {
+        let part = at + 1 + i * 5
+        let end = start
+        let left = f[part].to_u64()
+        while left > 0 && end < t.end {
+            let (c, len) = scalar(s, end)
+            let n = spelled_length(section(d, .Spellings), c)
+            if n > left { break }
+            left -= n
+            end += len
+        }
+        // The parts meet inside one character, as in ㍿. Only a bad dictionary has too long ones.
+        if left > 0 { break }
+        let word = std.bytes.load_u32_le(f, part + 1)
+        out.push(Token { start, end, origin: .Known, part: std.bytes.load_u16_le(words, word.to_u64() * format.WORD + 6), word })
+        start = end
+    }
+    if start != t.end {
+        out.truncate(first)
+        out.push(t)
+    }
+}

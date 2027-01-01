@@ -1,0 +1,453 @@
+namespace chinori_build.tests
+
+/// A dictionary of a few words. Ids: 1 noun, 2 particle, 3 proper noun, 4 symbol.
+fn sources() -> chinori_build.Sources {
+    let costs = "5 5\n"
+    for l in 0..5 { for r in 0..5 { costs.push("${l} ${r} ${if l == r { 500u64 } else { 0u64 }}\n") } }
+    chinori_build.Sources {
+        words: [chinori_build.File { name: "words.csv", text: "東京,3,3,3000,名詞,固有名詞,地域,一般,*,*,東京,トウキョウ,トーキョー
+東,1,1,6000,名詞,一般,*,*,*,*,東,ヒガシ,ヒガシ
+京都,3,3,3000,名詞,固有名詞,地域,一般,*,*,京都,キョウト,キョート
+都,1,1,4000,名詞,一般,*,*,*,*,都,ト,ト
+に,2,2,1000,助詞,格助詞,*,*,*,*,に,ニ,ニ
+関西,3,3,3000,名詞,固有名詞,地域,一般,*,*,関西,カンサイ,カンサイ
+空港,1,1,3000,名詞,一般,*,*,*,*,空港,クウコウ,クーコー
+関西空港,3,3,2000,名詞,固有名詞,地域,一般,*,*,関西空港,カンサイクウコウ,カンサイクーコー
+走っ,1,1,3000,名詞,一般,*,*,*,*,走る,ハシッ,ハシッ
+Ｑ,1,1,3000,名詞,一般,*,*,*,*,Ｑ,Ｑ,キュー
+" }]
+        matrix: chinori_build.File { name: "matrix.def", text: costs }
+        characters: chinori_build.File { name: "char.def", text: "DEFAULT 0 1 0 # comment
+SPACE 0 1 0
+KANJI 0 0 2
+ALPHA 1 1 0
+0x0020 SPACE
+0x000A SPACE
+0x3000 SPACE
+0x0041..0x005A ALPHA
+0x0061..0x007A ALPHA
+0x4E00..0x9FA5 KANJI
+" }
+        unknown: chinori_build.File { name: "unk.def", text: "DEFAULT,4,4,4000,記号,一般,*,*,*,*
+SPACE,4,4,4000,記号,一般,*,*,*,*
+KANJI,1,1,9000,名詞,一般,*,*,*,*
+ALPHA,1,1,5000,名詞,一般,*,*,*,*
+" }
+        notice: "licence"
+    }
+}
+
+fn dictionary() -> chinori.Dictionary fails { chinori_build.BadSource, chinori.BadDictionary } {
+    chinori.Dictionary.from_bytes(chinori_build.compile(sources())?)?
+}
+
+fn words(d: chinori.Dictionary, text: str, options: chinori.Options) -> str {
+    let out = ""
+    for t in d.tokenize(text, options) {
+        if !out.is_empty() { out.push("/") }
+        out.push(text[t.start..t.end])
+    }
+    out
+}
+
+test "takes the cheapest split" {
+    let d = dictionary()?
+    assert words(d, "東京都に", .{}) == "東京/都/に"
+    assert words(d, "", .{}) == ""
+    assert d.notice().starts_with("The dictionary in this file was converted") && d.notice().ends_with("\n\nlicence")
+}
+
+test "leaves out white space" {
+    let d = dictionary()?
+    assert words(d, " 東京 \n　都 ", .{}) == "東京/都"
+    assert words(d, "  ", .{}) == ""
+}
+
+test "guesses words it doesn't have" {
+    let d = dictionary()?
+    assert words(d, "東京にGitHub", .{}) == "東京/に/GitHub"
+    let m = d.analyze("GitHub", .{})
+    assert m[0].origin == .Unknown && m[0].reading == .None && m[0].base_form == "GitHub"
+    assert words(d, "😀😀東京", .{}) == "😀😀/東京"
+}
+
+test "looks up forms and readings" {
+    let d = dictionary()?
+    let m = d.analyze("東京に走っＱ", .{})
+    assert m[0].part_of_speech == "名詞,固有名詞,地域,一般,*,*"
+    assert m[0].reading == .Some("トウキョウ") && m[0].pronunciation == .Some("トーキョー")
+    assert m[1].pronunciation == .Some("ニ")
+    assert m[2].base_form == "走る" && m[2].reading == .Some("ハシッ")
+    assert m[3].reading == .Some("Ｑ") && m[3].pronunciation == .Some("キュー")
+}
+
+test "splits compounds for search" {
+    let d = dictionary()?
+    assert words(d, "関西空港", .{}) == "関西空港"
+    assert words(d, "関西空港", .{ mode: .Search }) == "関西/空港"
+}
+
+test "takes words of your own" {
+    let d = dictionary()?
+    d.add_word(chinori.Word { surface: "京都に", reading: "キョウトニ", part_of_speech: "名詞,一般,*,*,*,*" })?
+    // This small dictionary has no general proper nouns, which is the default.
+    let unknown = try { d.add_word(chinori.Word { surface: "あ", reading: "ア" })?; false } catch { chinori.UnknownPartOfSpeech { .. } => true }
+    assert unknown
+    let m = d.analyze("東京都に", .{})
+    assert m.len() == 2 && m[1].surface == "京都に" && m[1].reading == .Some("キョウトニ") && m[1].origin == .Own
+}
+
+fn readings(d: chinori.Dictionary, text: str) -> str {
+    let out = ""
+    for m in d.analyze(text, .{}) { out.push("${m.surface}:${m.reading ?? "-"} ") }
+    out
+}
+
+test "takes the first of your own words that cost the same" {
+    let d = dictionary()?
+    let noun = "名詞,一般,*,*,*,*"
+    for (surface, reading, cost) in [("東京", "イ", -9000i32), ("東", "ロ", -1000i32), ("東京", "ハ", -9000i32), ("東京都", "ニ", -1000i32)] {
+        d.add_word(chinori.Word { surface: surface.clone(), reading: reading.clone(), part_of_speech: noun.clone(), cost })?
+    }
+    assert readings(d, "東京都") == "東京:イ 都:ト "
+    d.add_word(chinori.Word { surface: "東京", reading: "ホ", part_of_speech: noun.clone(), cost: -9001 })?
+    assert readings(d, "東京都") == "東京:ホ 都:ト "
+    // One that begins like others, and one whose beginning isn't a word.
+    d.add_word(chinori.Word { surface: "東京都に😀", reading: "ヘ", part_of_speech: noun.clone(), cost: -20000 })?
+    assert readings(d, "東京都に😀") == "東京都に😀:ヘ "
+    assert readings(d, "東京都に") == "東京:ホ 都:ト に:ニ "
+}
+
+test "reads words of your own from a CSV" {
+    let d = dictionary()?
+    d.add_words("\u{FEFF}# surface, reading, part of speech, cost\r
+京都に,キョウトニ,\"名詞,一般,*,*,*,*\"\r
+\r
+  \t
+\"#a,\"\"b\", エー ,\"名詞,固有名詞,地域,一般,*,*\", -12000
+\"走っ\" ,ソウ,\"助詞,格助詞,*,*,*,*\",")?
+    let m = d.analyze("東京都に#a,\"b走っ", .{})
+    assert m.len() == 4
+    assert m[1].surface == "京都に" && m[1].reading == .Some("キョウトニ") && m[1].origin == .Own
+    assert m[2].surface == "#a,\"b" && m[2].reading == .Some("エー") && m[2].part_of_speech == "名詞,固有名詞,地域,一般,*,*"
+    assert m[3].part_of_speech == "助詞,格助詞,*,*,*,*" && m[3].reading == .Some("ソウ")
+    d.add_words("")?
+}
+
+test "says which of your own words is wrong, and adds none" {
+    let noun = "\"名詞,一般,*,*,*,*\""
+    for (bad, reason) in [
+        ("京都", "expected a surface and a reading"),
+        (",キョウト", "the surface is empty"),
+        ("京都,,${noun}", "the reading is empty"),
+        ("京都,キョウト,名詞,一般,*,*,*,*", "expected at most 4 fields, found 8; a part of speech goes in double quotes"),
+        ("京都,キョウト,${noun},1.5", "the cost is not a whole number: 1.5"),
+        ("京都,キョウト,${noun},3000000000", "the cost is out of range: 3000000000"),
+        ("京都,キョウト,\"名詞,一般", "a quote is not closed"),
+        ("京都,キョウト,${noun}x", "text after a closing quote"),
+        ("京都,キョウト,名詞", "the dictionary has no part of speech 名詞"),
+        // This small dictionary doesn't have the default.
+        ("京都,キョウト", "the dictionary has no part of speech 名詞,固有名詞,一般,*,*,*"),
+    ] {
+        let d = dictionary()?
+        let e = try { d.add_words("# mine\n\n東京都,ア,${noun}\n${bad}\n")?; "" } catch { chinori.BadWord { line, reason } => "${line}: ${reason}" }
+        assert e == "4: ${reason}"
+        assert words(d, "東京都", .{}) == "東京/都"
+    }
+}
+
+fn blank(s: str) -> bool { s.replace("　", "").trim().is_empty() }
+
+test "covers any text, in order" (seed: u64, mut t: std.Tape) {
+    let d = dictionary()?
+    let pool: Vec<str> = ["東", "京", "都", "に", "走っ", "関西空港", " ", "　", "\n", "a", "Zz", "😀", "é", "ｱ", "鬱", "\0", "𠮷"]
+    let text = ""
+    for _ in 0..t.pick(30) { text.push(pool[t.pick(pool.len())]) }
+    for mode in [chinori.Mode.Normal, chinori.Mode.Middle, chinori.Mode.Search] { covers(d, text, mode) }
+}
+
+fn covers(d: chinori.Dictionary, text: str, mode: chinori.Mode) {
+    let at: u64 = 0
+    for k in d.tokenize(text, .{ mode }) {
+        assert k.start >= at && k.end > k.start
+        assert blank(text[at..k.start])
+        at = k.end
+    }
+    assert blank(text[at..])
+}
+
+test "covers any text with SudachiDict, in order" (seed: u64, mut t: std.Tape) {
+    let d = joining_dictionary()?
+    let pool: Vec<str> = ["二", "十", "万", "1", "５", "0", ",", ".", "．", "…", "⑩", "㈱", "㍿", "株式会社", "ヴァル", "カン", "ー", "ァ", "ｶ", "々", " ", "　", "\n", "tel", "é", "😀", "\u{0301}", "゛"]
+    let text = ""
+    for _ in 0..t.pick(30) { text.push(pool[t.pick(pool.len())]) }
+    for mode in [chinori.Mode.Normal, chinori.Mode.Middle, chinori.Mode.Search] { covers(d, text, mode) }
+    for m in d.analyze(text, .{}) { assert m.part_of_speech.len() > 0 }
+}
+
+fn refused(move b: Vec<u8>) -> bool {
+    try { let _ = chinori.Dictionary.from_bytes(move b)?; false } catch {
+        chinori.BadDictionary.NotADictionary | chinori.BadDictionary.Truncated | chinori.BadDictionary.Corrupt => true,
+    }
+}
+
+test "refuses damaged dictionaries" {
+    let bytes = chinori_build.compile(sources())?
+    assert refused([])
+    assert refused(bytes.slice(0, 100))
+    assert refused(bytes.slice(0, bytes.len() - 1))
+    let flipped = bytes.clone()
+    flipped[bytes.len() / 2] = flipped[bytes.len() / 2] ^ 1
+    assert refused(move flipped)
+}
+
+/// Where a section starts, and its size.
+fn place_of(b: [u8], s: chinori.format.Section) -> (u64, u64) {
+    let at = chinori.format.HASHED_FROM + s.index() * 8
+    (std.bytes.load_u32_le(b, at).to_u64(), std.bytes.load_u32_le(b, at + 4).to_u64())
+}
+
+/// Makes the checksum right again.
+fn sign(mut b: Vec<u8>) {
+    let h = std.hash.Xxh64.new(0)
+    h.update(b.view_of()[chinori.format.HASHED_FROM..])
+    b.put_u64_le(16, h.finish())
+}
+
+test "refuses dictionaries that point outside themselves" {
+    let bytes = chinori_build.compile(joining_sources())?
+    sign(mut bytes)
+    assert !refused(bytes.clone())
+    let taken = ""
+    // The last number is of how many bytes.
+    for (section, at, value, size) in [
+        (chinori.format.Section.Kinds, 0x3042u64, 0xFFu32, 1u64), (.KindTable, 0, 0xFFFF, 4), (.KindTable, 0, 0x8000_0000, 4), (.KindTable, 4, 0, 4), (.KindTable, 4, 0x8000_0000, 4)
+        (.Categories, 4, 0xFFFF, 2), (.Categories, 6, 0xFFFF, 2), (.Unknowns, 2, 0xFFFF, 2), (.Unknowns, 6, 0xFFFF, 2)
+        // A root that's a leaf, and one whose own word is past the end.
+        (.Units, 0, 0xFFFF_FFFF, 4), (.Units, 0, 0x7FFF_FFFF, 4)
+        (.Words, 0, 0x7FFF, 2), (.Words, 2, 0xFFFF, 2), (.Words, 6, 0xFFFF, 2), (.Words, 8, 0xFFFF_FFF0, 4), (.Words, 8, 0xFFFF_FFFF, 4)
+        (.Parts, 0, 0, 4), (.Parts, 0, 0xFFFF_FFFF, 4), (.Parts, 4, 0xFFFF, 2), (.Matrix, 0, 0, 4), (.Matrix, 0, 0xFFFF_FFFF, 4)
+        (.Info, 16, 0xFFFF, 2), (.Info, 18, 0xFFFF, 2), (.Spellings, 0, 0xFFFF_FFFF, 4), (.Spellings, 6, 0xFFFF, 2)
+    ] {
+        let b = bytes.clone()
+        let (from, _) = place_of(b, section)
+        for i in 0..size { b[from + at + i] = (value >> (i * 8).to_u32() & 0xFF).to_u8() }
+        sign(mut b)
+        if !refused(move b) { taken.push("${section} ${at} ${value}\n") }
+    }
+    assert taken == ""
+    // Words without an end.
+    let b = bytes.clone()
+    let (words, size) = place_of(b, .Words)
+    for i in 0..size / chinori.format.WORD { b[words + i * chinori.format.WORD + 1] = 0 }
+    sign(mut b)
+    assert refused(move b)
+}
+
+test "never fails with a dictionary someone changed" (seed: u64, mut t: std.Tape) {
+    let whole = chinori_build.compile(if t.pick(4) == 0 { sources() } else { joining_sources() })?
+    let b = whole.clone()
+    let all = [chinori.format.Section.KindTable, .Categories, .Unknowns, .Units, .Words, .Features, .Parts, .Matrix, .Info, .Spellings, .Kinds, .Codes]
+    for _ in 0..1 + t.pick(3) {
+        let (from, size) = place_of(whole, all[t.pick(all.len)])
+        // Now and then it's where the sections are that changes.
+        if t.pick(20) == 0 { from = chinori.format.HASHED_FROM; size = chinori.format.SECTIONS * 8 }
+        let at = from + t.pick(size)
+        if t.pick(3) == 0 { at = from + t.pick(std.num.min(size, 64)) }
+        b[at] = [0u8, 1, 2, 5, 0x7F, 0x80, 0xFE, 0xFF, b[at] ^ 1, b[at] ^ 0x80][t.pick(10)]
+    }
+    sign(mut b)
+    let d = try { chinori.Dictionary.from_bytes(move b)? } catch {
+        chinori.BadDictionary.NotADictionary | chinori.BadDictionary.Truncated | chinori.BadDictionary.Corrupt => { return },
+    }
+    let text = "医薬品株式会社は𠮷野㍿、ヴァルカンーの1,000.5万二十七ｔｅｌTEL℡ＧｉｔHub 一二　住んだ附属…⑩㈱😀\u{0301}々ア,イ平成日"
+    for mode in [chinori.Mode.Normal, chinori.Mode.Middle, chinori.Mode.Search] {
+        for m in d.analyze(text, .{ mode }) { assert !m.surface.is_empty() }
+        for m in d.analyze(text, .{ mode, join: false }) { assert !m.surface.is_empty() }
+    }
+    let _ = d.notice()
+    let _ = try { d.add_words("附属,フ,\"名詞,普通名詞,一般,*,*,*\"")?; true } catch { chinori.BadWord { .. } => false }
+    let _ = d.analyze(text, .{})
+}
+
+test "says where a source is wrong" {
+    let s = sources()
+    s.words[0].text.push("東京,3,3\n")
+    let e = try { let _ = chinori_build.compile(s)?; "" } catch { chinori_build.BadSource { file, line, reason } => "${file}:${line}: ${reason}" }
+    assert e == "words.csv:11: expected 13 fields, found 3"
+}
+
+/// The same as SudachiDict writes it. The last word is only a part of others.
+fn sudachi_sources() -> chinori_build.Sources {
+    let s = sources()
+    s.words = [chinori_build.File { name: "small_lex.csv", text: "医薬品,1,1,3000,医薬品,名詞,普通名詞,一般,*,*,*,イヤクヒン,医薬品,*,B,1/4,*,*,*
+医薬,1,1,5000,医薬,名詞,普通名詞,一般,*,*,*,イヤク,医薬,*,A,*,*,*,*
+附属,1,1,3000,附属,名詞,普通名詞,一般,*,*,*,フゾク,付属,*,A,*,*,*,*
+github,3,2,3000,GitHub,名詞,固有名詞,一般,*,*,*,ギットハブ,GitHub,*,A,*,*,*,*
+品,-1,-1,0,品,接尾辞,名詞的,一般,*,*,*,ヒン,品,*,A,*,*,*,*
+ア\\u002cイ,1,1,3000,ア\\u002cイ,名詞,普通名詞,一般,*,*,*,アイ,ア\\u002cイ,*,A,*,*,*,*
+𠮷野,3,3,3000,𠮷野,名詞,固有名詞,一般,*,*,*,ヨシノ,吉野,*,A,*,*,*,*
+住ん,1,1,3000,住ん,動詞,一般,*,*,*,*,スン,住む,8,A,*,*,*,*
+住む,1,1,3000,住む,動詞,一般,*,*,*,*,スム,住む,*,A,*,*,*,*
+" }]
+    s.characters.text.push("0x0300..0x036F ALL NOOOVBOW\n0x4E00 NOOOVBOW\n0x1F3FB..0x1F3FE ALL NOOOVBOW\n")
+    s
+}
+
+test "reads long words of SudachiDict" {
+    // 255 bytes and more take a longer length.
+    for n in [84u64, 85, 86, 200] {
+        let s = sudachi_sources()
+        let long = ""
+        for _ in 0..n { long.push("ア") }
+        s.words[0].text.push("${long},1,1,-9000,${long},名詞,普通名詞,一般,*,*,*,${long},${long},*,A,*,*,*,*\n")
+        let m = chinori.Dictionary.from_bytes(chinori_build.compile(s)?)?.analyze(long, .{})
+        assert m.len() == 1 && m[0].base_form == long && m[0].reading == .Some(long.clone())
+    }
+}
+
+test "reads SudachiDict" {
+    let d = chinori.Dictionary.from_bytes(chinori_build.compile(sudachi_sources())?)?
+    assert words(d, "医薬品附属", .{}) == "医薬品/附属"
+    assert words(d, "附属医薬品", .{ mode: .Search }) == "附属/医薬/品"
+    let m = d.analyze("附属ＧｉｔＨＵＢ　ア,イ𠮷野住ん", .{})
+    assert m.len() == 5
+    assert m[0].base_form == "附属" && m[0].normalized_form == "付属"
+    assert m[1].surface == "ＧｉｔＨＵＢ" && m[1].base_form == "GitHub" && m[1].reading == .Some("ギットハブ")
+    assert m[2].surface == "ア,イ" && m[3].normalized_form == "吉野" && m[4].base_form == "住む"
+    let parts = d.analyze("医薬品", .{ mode: .Search })
+    assert parts[1].part_of_speech == "接尾辞,名詞的,一般,*,*,*" && parts[1].reading == .Some("ヒン")
+    // Characters with only marks keep their category: this is still one guess of two kanji. But none
+    // starts with 一 here.
+    assert words(d, "二一", .{}) == "二一" && words(d, "一二", .{}) == "一/二"
+}
+
+/// More of SudachiDict: what numbers and runs of katakana are made of, and spellings with several
+/// characters.
+fn joining_sources() -> chinori_build.Sources {
+    let s = sudachi_sources()
+    for (surface, part, reading) in [
+        ("二", "名詞,数詞,*,*,*,*", "ニ"), ("七", "名詞,数詞,*,*,*,*", "ナナ"), ("十", "名詞,数詞,*,*,*,*", "ジュウ"), ("万", "名詞,数詞,*,*,*,*", "マン")
+        ("1", "名詞,数詞,*,*,*,*", "イチ"), ("0", "名詞,数詞,*,*,*,*", "レイ"), ("5", "名詞,数詞,*,*,*,*", "ゴ")
+        (".", "補助記号,句点,*,*,*,*", "．"), ("\\u002c", "補助記号,読点,*,*,*,*", "、"), ("...", "補助記号,句点,*,*,*,*", "・・・")
+        ("(株)", "名詞,普通名詞,一般,*,*,*", "カブシキガイシャ"), ("平成", "名詞,固有名詞,一般,*,*,*", "ヘイセイ"), ("日", "名詞,普通名詞,一般,*,*,*", "ニチ")
+        ("ヴァル", "名詞,固有名詞,一般,*,*,*", "ヴァル"), ("カン", "名詞,普通名詞,一般,*,*,*", "カン"), ("メンチ", "名詞,普通名詞,一般,*,*,*", "メンチ"), ("カツ", "名詞,普通名詞,一般,*,*,*", "カツ"), ("ボタン", "名詞,普通名詞,一般,*,*,*", "ボタン")
+        ("tel", "名詞,普通名詞,一般,*,*,*", "テル")
+    ] { s.words[0].text.push("${surface},1,1,1000,${surface},${part},${reading},${surface},*,A,*,*,*,*\n") }
+    s.words[0].text.push("TEL,1,1,1000,℡,補助記号,一般,*,*,*,*,キゴウ,℡,*,A,*,*,*,*\n")
+    // Its parts are the two words after it, counting all from 0.
+    s.words[0].text.push("株式会社,1,1,1000,株式会社,名詞,普通名詞,一般,*,*,*,カブシキガイシャ,株式会社,*,C,30/31,30/31,*,*
+株式,1,1,5000,株式,名詞,普通名詞,一般,*,*,*,カブシキ,株式,*,A,*,*,*,*
+会社,1,1,5000,会社,名詞,普通名詞,一般,*,*,*,カイシャ,会社,*,A,*,*,*,*
+医薬品株式会社,1,1,1000,医薬品株式会社,名詞,固有名詞,一般,*,*,*,イヤクヒンカブシキガイシャ,医薬品株式会社,*,C,1/4/30/31,0/29,*,*
+")
+    s.characters.text.push("SYMBOL 1 1 0\nNUMERIC 1 1 0\nKANJINUMERIC 0 1 0\nKATAKANA 1 1 2
+0x0021..0x002F SYMBOL\n0x300C..0x300D SYMBOL\n0x0030..0x0039 NUMERIC\n0x30A1..0x30FF KATAKANA\n0x30FC NOOOVBOW\n0x30A1 NOOOVBOW
+0x3005 KANJI NOOOVBOW\n0x3000..0x303F SYMBOL
+")
+    s.characters.text.push("0x4E8C KANJINUMERIC KANJI\n0x4E03 KANJINUMERIC KANJI\n0x4E07 KANJINUMERIC KANJI\n0x5341 KANJINUMERIC KANJI\n")
+    for (category, part) in [("SYMBOL", "補助記号,一般,*,*,*,*"), ("NUMERIC", "名詞,数詞,*,*,*,*"), ("KANJINUMERIC", "名詞,数詞,*,*,*,*"), ("KATAKANA", "名詞,普通名詞,一般,*,*,*")] {
+        s.unknown.text.push("${category},1,1,9000,${part}\n")
+    }
+    s
+}
+
+fn joining_dictionary() -> chinori.Dictionary fails { chinori_build.BadSource, chinori.BadDictionary } {
+    chinori.Dictionary.from_bytes(chinori_build.compile(joining_sources())?)?
+}
+
+test "joins numerals" {
+    let d = joining_dictionary()?
+    for (text, split, number) in [
+        ("二十七日", "二十七/日", "27"), ("二日", "二/日", "2"), ("十", "十", "10"), ("二万十", "二万十", "20010"), ("七二", "七二", "72")
+        ("1,000", "1,000", "1000"), ("１５０", "１５０", "150"), ("1.50", "1.50", "1.5"), ("1.5万", "1.5万", "15000"), ("②⑩", "②⑩", "210")
+        // None of these is one number. A mark after one isn't part of it.
+        ("1,00", "1/,/0/0", "1"), ("1.5.5", "1/./5/./5", "1"), ("十万万", "十/万/万", "10"), ("15,日", "15/,/日", "15"), ("15.", "15/.", "15"), ("1 5", "1/5", "1")
+        ("万", "万", "万")
+    ] {
+        assert words(d, text, .{}) == split
+        assert d.analyze(text, .{})[0].normalized_form == number
+    }
+    let m = d.analyze("１,０００日", .{})
+    assert m[0].origin == .Number && m[0].part_of_speech == "名詞,数詞,*,*,*,*" && m[0].base_form == "1,000"
+    assert d.analyze("二十七", .{})[0].reading == .Some("ニジュウナナ")
+    assert words(d, "二十七", .{ mode: .Search }) == "二十七"
+    assert words(d, "二十七", .{ join: false }) == "二/十/七"
+    // Own words stay as they are.
+    d.add_words("十,トオ,\"名詞,数詞,*,*,*,*\"")?
+    assert words(d, "二十七", .{}) == "二/十/七"
+}
+
+test "reads on when marks are numerals" {
+    let s = joining_sources()
+    s.characters.text.push("0x002C NUMERIC\n0x002E NUMERIC\n")
+    let d = chinori.Dictionary.from_bytes(chinori_build.compile(s)?)?
+    for text in ["1,00", "1.5.5", ",1", "1,.", "1,000"] { covers(d, text, .Normal) }
+}
+
+test "joins katakana the dictionary doesn't have all of" {
+    let d = joining_dictionary()?
+    assert words(d, "ヴァルカンに", .{ join: false }) == "ヴァル/カン/に"
+    let m = d.analyze("ヴァルカン", .{})
+    assert m.len() == 1 && m[0].origin == .Unknown && m[0].reading == .None && m[0].part_of_speech == "名詞,普通名詞,一般,*,*,*"
+    assert words(d, "ヴァルカン", .{ mode: .Search }) == "ヴァルカン"
+    // Words of three characters or more stay apart, and so does what doesn't touch.
+    assert words(d, "メンチボタン", .{}) == "メンチ/ボタン"
+    assert words(d, "ヴァル カン", .{}) == "ヴァル/カン"
+    assert words(d, "ーカツカン", .{}) == "ー/カツカン"
+    d.add_words("カン,カン,\"名詞,普通名詞,一般,*,*,*\"")?
+    assert words(d, "ヴァルカン", .{}) == "ヴァル/カン"
+}
+
+test "finds words by other spellings" {
+    let d = joining_dictionary()?
+    let m = d.analyze("㈱……㍻㍿", .{})
+    assert words(d, "㈱……㍻㍿", .{}) == "㈱/…/…/㍻/㍿"
+    assert m[0].base_form == "(株)" && m[1].base_form == "..." && m[3].base_form == "平成" && m[4].reading == .Some("カブシキガイシャ")
+    // ㍿ is one character, so it can't be split.
+    assert words(d, "株式会社㍿", .{ mode: .Search }) == "株式/会社/㍿"
+    // TEL is how SudachiDict spells ℡, but in a text it's the word tel.
+    assert d.analyze("℡", .{})[0].base_form == "℡" && d.analyze("TEL", .{})[0].reading == .Some("テル")
+    // Words don't divide runs of letters.
+    assert words(d, "telegraph", .{}) == "telegraph" && words(d, "telに", .{}) == "tel/に"
+}
+
+test "ends ties as MeCab or Sudachi do" {
+    // 東京 and 都 cost 7000 together, and so does this.
+    let s = sources()
+    s.words[0].text.push("東京都,3,1,7000,名詞,一般,*,*,*,*,東京都,トウキョウト,トーキョート\n")
+    assert words(chinori.Dictionary.from_bytes(chinori_build.compile(s)?)?, "東京都", .{}) == "東京/都"
+    s = sudachi_sources()
+    // 医薬 and 住む: 5000 and 3000, and 500 for two nouns.
+    s.words[0].text.push("医薬住む,1,1,8500,医薬住む,名詞,普通名詞,一般,*,*,*,イヤクスム,医薬住む,*,A,*,*,*,*\n")
+    let d = chinori.Dictionary.from_bytes(chinori_build.compile(s)?)?
+    assert words(d, "医薬住む", .{}) == "医薬住む"
+    let noun = "名詞,普通名詞,一般,*,*,*"
+    for reading in ["イ", "ロ"] { d.add_word(chinori.Word { surface: "附属", reading: reading.clone(), part_of_speech: noun.clone(), cost: -9000 })? }
+    assert readings(d, "附属") == "附属:イ "
+}
+
+test "splits compounds as far as it's asked to" {
+    let d = joining_dictionary()?
+    for (text, normal, middle, search) in [
+        ("医薬品株式会社", "医薬品株式会社", "医薬品/株式会社", "医薬/品/株式/会社"), ("株式会社", "株式会社", "株式/会社", "株式/会社")
+        // Without longer parts it isn't split halfway. ㍿ isn't a place to split the first one.
+        ("医薬品", "医薬品", "医薬品", "医薬/品"), ("医薬品㍿", "医薬品㍿", "医薬品/㍿", "医薬品㍿")
+    ] {
+        assert words(d, text, .{}) == normal
+        assert words(d, text, .{ mode: .Middle }) == middle
+        assert words(d, text, .{ mode: .Search }) == search
+    }
+    let m = d.analyze("医薬品株式会社", .{ mode: .Middle })
+    assert m[0].reading == .Some("イヤクヒン") && m[1].part_of_speech == "名詞,普通名詞,一般,*,*,*"
+    assert words(dictionary()?, "関西空港", .{ mode: .Middle }) == "関西空港"
+}
+
+test "says which SudachiDict word has bad parts" {
+    for (word, reason) in [("1/1", "the parts aren't as long as the whole"), ("99", "99 is out of range")] {
+        let s = sudachi_sources()
+        s.words[0].text.push("薬品,1,1,3000,薬品,名詞,普通名詞,一般,*,*,*,ヤクヒン,薬品,*,B,${word},*,*,*\n")
+        let e = try { let _ = chinori_build.compile(s)?; "" } catch { chinori_build.BadSource { file, line, reason } => "${file}:${line}: ${reason}" }
+        assert e == "small_lex.csv:10: ${reason}"
+    }
+}

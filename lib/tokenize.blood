@@ -1,0 +1,378 @@
+/// The search for the cheapest split. Ties end as in MeCab, or with SudachiDict as in Sudachi.
+namespace chinori
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// The likeliest words.
+    Normal
+    /// Splits only the longest compounds, where SudachiDict says: 選挙管理委員会 is 選挙, 管理 and
+    /// 委員会. With IPADIC it's the same as `Normal`.
+    Middle
+    /// Also splits long compounds, as a search index wants: 関西国際空港 is 関西, 国際 and 空港.
+    /// SudachiDict says how to split each word. With IPADIC long words just cost more.
+    Search
+}
+
+@derive(Copy)
+pub struct Options {
+    pub mode: Mode = Mode.Normal
+    /// With SudachiDict, makes one word of a number, such as 二十七 or 1,000, and of a run of katakana
+    /// that the dictionary doesn't have all of, as Sudachi does. IPADIC's words are never joined.
+    pub join: bool = true
+}
+
+/// Longer runs of one kind of character, such as katakana, aren't guessed to be one word. This is
+/// MeCab's default for `max-grouping-size`: see THIRD_PARTY_NOTICES.md.
+priv const LONGEST_GROUP: u64 = 24
+priv const NONE: u32 = 0xFFFF_FFFF
+
+@derive(Copy)
+priv struct Node {
+    start: u64
+    end: u64
+    cost: i64
+    word: u32
+    /// The node before it on the cheapest way here.
+    before: u32
+    /// The next node that ends at the same place.
+    sibling: u32
+    left: u16
+    right: u16
+    part: u16
+    origin: Origin
+}
+
+/// Working memory for `Dictionary.tokenize_into`, to keep between texts.
+pub struct Lattice {
+    priv nodes: Vec<Node>
+    /// For each byte of the text, the last node added that ends there.
+    priv ends: Vec<u32>
+    /// Where the run of characters with a category in common ends, for SudachiDict.
+    priv run_end: u64
+}
+
+pub fn Lattice.new() -> Lattice { Lattice { nodes: [], ends: [], run_end: 0 } }
+
+/// Splits `text` into words. White space is left out.
+pub fn Dictionary.tokenize(d: Dictionary, text: str, options: Options) -> Vec<Token> {
+    let lattice = Lattice.new()
+    let out: Vec<Token> = []
+    d.tokenize_into(text, options, mut lattice, mut out)
+    out
+}
+
+/// `tokenize` that appends to `out` and reuses the memory of `lattice`.
+pub fn Dictionary.tokenize_into(d: Dictionary, text: str, options: Options, mut lattice: Lattice, mut out: Vec<Token>) {
+    let s: [u8] = text
+    let has_splits = std.bytes.load_u32_le(section(d, .Info), 0) & format.HAS_SPLITS != 0
+    lattice.nodes.clear()
+    lattice.ends.clear()
+    lattice.run_end = 0
+    for _ in 0..s.len + 1 { lattice.ends.push(NONE) }
+    lattice.nodes.push(Node { start: 0, end: 0, cost: 0, word: 0, before: NONE, sibling: NONE, left: 0, right: 0, part: 0, origin: .Unknown })
+    lattice.ends[0] = 0
+    let w = Walk {
+        codes: section(d, .Codes), kinds: section(d, .Kinds), kind_table: section(d, .KindTable), categories: section(d, .Categories)
+        unknowns: section(d, .Unknowns), units: section(d, .Units), words: section(d, .Words)
+        space: std.bytes.load_u32_le(section(d, .KindTable), section(d, .Kinds)[0x20].to_u64() * 8 + 4)
+        matrix: section(d, .Matrix)[4..]
+        penalty: options.mode == .Search && !has_splits, is_sudachi: has_splits
+        spellings: section(d, .Spellings), letters: std.bytes.load_u32_le(section(d, .Info), 12)
+    }
+    for pos in 0..s.len {
+        if lattice.ends[pos] != NONE { step(d, w, s, pos, mut lattice) }
+    }
+    // The end of the text, or of the last word if only spaces follow it.
+    let last = s.len
+    while lattice.ends[last] == NONE { last -= 1 }
+    let (best, _) = cheapest(d, w, lattice, last, 0)
+    let found: Vec<Token> = []
+    let at = best
+    while at != 0 {
+        let n = lattice.nodes[at.to_u64()]
+        found.push(Token { start: n.start, end: n.end, origin: n.origin, part: n.part, word: n.word })
+        at = n.before
+    }
+    found.reverse()
+    if options.join {
+        if joins(d) is .Some(j) {
+            join_numerals(d, w, j, text, mut found)
+            join_katakana(d, w, j, text, lattice, mut found)
+        }
+    }
+    for t in found { if options.mode != .Normal && has_splits { push_parts(d, s, t, options.mode, mut out) } else { out.push(t) } }
+}
+
+/// The parts of the dictionary the search reads.
+priv struct Walk {
+    codes: view [u8]
+    kinds: view [u8]
+    kind_table: view [u8]
+    categories: view [u8]
+    unknowns: view [u8]
+    units: view [u8]
+    words: view [u8]
+    matrix: view [u8]
+    space: u32
+    /// Long words cost more.
+    penalty: bool
+    /// Guess as Sudachi does, not MeCab.
+    is_sudachi: bool
+    spellings: view [u8]
+    /// The categories of letters that words can't divide.
+    letters: u32
+}
+
+@derive(Copy)
+priv struct Kind { category: u32, set: u32, no_start: bool }
+
+priv fn kind_of(w: Walk, c: u32) -> Kind {
+    // MeCab takes everything past the BMP for character 0.
+    let k = w.kinds[if c > 0xFFFF { 0 } else { c.to_u64() }].to_u64() * 8
+    let category = std.bytes.load_u32_le(w.kind_table, k)
+    Kind { category: category & ~format.NO_START, set: std.bytes.load_u32_le(w.kind_table, k + 4), no_start: category & format.NO_START != 0 }
+}
+
+/// Where the trie goes from `node` with `c`, or 0 if no word does.
+@inline
+priv fn Walk.child(w: Walk, node: u64, c: u32) -> u64 {
+    let code = std.bytes.load_u16_le(w.codes, c.to_u64() * 2).to_u64()
+    if code == 0 { return w.spelled_child(node, c) }
+    w.follow(node, code)
+}
+
+/// The same for a character that the dictionary spells another way.
+priv fn Walk.spelled_child(w: Walk, node: u64, c: u32) -> u64 {
+    let pairs = spelling(w.spellings, c)
+    if pairs.len == 0 { return 0 }
+    let at = node
+    for i in 0..pairs.len / 4 {
+        let code = std.bytes.load_u16_le(pairs, i * 4 + 2).to_u64()
+        // Below 0 is a leaf, which nothing follows.
+        if code == 0 || std.bytes.load_i32_le(w.units, at * 8) < 0 { return 0 }
+        at = w.follow(at, code)
+        if at == 0 { return 0 }
+    }
+    at
+}
+
+@inline
+priv fn Walk.follow(w: Walk, node: u64, code: u64) -> u64 {
+    let next = std.bytes.load_i32_le(w.units, node * 8).to_u64() + code
+    if next * 8 >= w.units.len || std.bytes.load_u32_le(w.units, next * 8 + 4).to_u64() != node { return 0 }
+    next
+}
+
+/// Whether `at`, after the character `c`, is inside a run of letters: Ag isn't a word in Agnodice.
+/// Adapted from Sudachi's `UTF8InputTextBuilder`: see THIRD_PARTY_NOTICES.md.
+@inline
+priv fn Walk.divides(w: Walk, s: [u8], at: u64, c: u32) -> bool {
+    // Mostly it's kana or kanji.
+    if c >= 0x3000 && c < 0xA000 || w.letters == 0 || at == s.len { return false }
+    let set = kind_of(w, c).set & w.letters
+    if set == 0 { return false }
+    let (next, _) = scalar(s, at)
+    kind_of(w, next).set & set != 0
+}
+
+/// Adds every word that can start at `pos`, each joined to the cheapest way to get there.
+priv fn step(d: Dictionary, w: Walk, s: [u8], pos: u64, mut lattice: Lattice) {
+    let start = pos
+    while start < s.len {
+        let (c, len) = scalar(s, start)
+        if kind_of(w, c).set & w.space == 0 { break }
+        start += len
+    }
+    if start == s.len { return }
+
+    let first = lattice.nodes.len()
+    // The trie: shorter words before longer ones.
+    let node: u64 = 0
+    let at = start
+    while at < s.len {
+        let (c, len) = scalar(s, at)
+        if c > 0xFFFF {
+            // The trie has these as two halves, as in UTF-16.
+            node = w.child(node, 0xD7C0 + (c >> 10))
+            // A leaf has no second half.
+            if node == 0 || std.bytes.load_i32_le(w.units, node * 8) < 0 { break }
+            c = 0xDC00 | c & 0x3FF
+        }
+        let next = w.child(node, c)
+        if next == 0 { break }
+        at += len
+        let base = std.bytes.load_i32_le(w.units, next * 8)
+        if base < 0 {
+            if !w.divides(s, at, c) { add_words(w, (-(base + 1)).to_u64(), start, at, mut lattice) }
+            break
+        }
+        let end = base.to_u64() * 8
+        if std.bytes.load_u32_le(w.units, end + 4).to_u64() == next && !w.divides(s, at, c) {
+            add_words(w, (-(std.bytes.load_i32_le(w.units, end) + 1)).to_u64(), start, at, mut lattice)
+        }
+        node = next
+    }
+    if !d.own.is_empty() { add_own_nodes(d, s, start, mut lattice) }
+    if w.is_sudachi { add_sudachi_guesses(w, s, start, first, mut lattice) } else { add_guesses(w, s, start, first, mut lattice) }
+
+    // `cheapest` comes by these in the reverse order. In MeCab, among equals the one that starts last
+    // wins, and of those the first one here; in Sudachi it's the first of all.
+    let count = lattice.nodes.len() - first
+    for k in 0..count {
+        let i = if w.is_sudachi { first + k } else { first + count - 1 - k }
+        let n = lattice.nodes[i]
+        let (before, cost) = cheapest(d, w, lattice, pos, n.left)
+        n.before = before
+        n.cost += cost
+        if w.penalty && !(n.origin is .Own) { n.cost += compound_penalty(w, s, n.start, n.end) }
+        n.sibling = lattice.ends[n.end]
+        lattice.nodes[i] = n
+        lattice.ends[n.end] = i.to_u32()
+    }
+}
+
+/// The cheapest node that ends at `pos`, if what follows has the left id `left`, and that cost. Adapted
+/// from `connect` in MeCab's `viterbi.cpp`, as is the order `step` adds nodes in: see
+/// THIRD_PARTY_NOTICES.md.
+priv fn cheapest(d: Dictionary, w: Walk, lattice: Lattice, pos: u64, left: u16) -> (u32, i64) {
+    let row = w.matrix[left.to_u64() * d.width * 2..(left.to_u64() + 1) * d.width * 2]
+    let nodes = lattice.nodes.view_of()
+    let best = NONE
+    let best_cost = std.i64.MAX / 2
+    // With 1, the last of the equals wins.
+    let margin: i64 = if w.is_sudachi { 1 } else { 0 }
+    let at = lattice.ends[pos]
+    while at != NONE {
+        let n = nodes[at.to_u64()]
+        let cost = n.cost + std.bytes.load_i16_le(row, n.right.to_u64() * 2).to_i64()
+        if cost < best_cost + margin { best = at; best_cost = cost }
+        at = n.sibling
+    }
+    (best, best_cost)
+}
+
+priv fn add_words(w: Walk, first: u64, start: u64, end: u64, mut lattice: Lattice) {
+    let i = first
+    while true {
+        add_node(w.words, i, start, end, .Known, mut lattice)
+        if std.bytes.load_u16_le(w.words, i * format.WORD) & format.LAST != 0 { break }
+        i += 1
+    }
+}
+
+/// Adds the guesses for a word at `start` that the dictionary may not have. Adapted from `lookup` in
+/// MeCab's `tokenizer.cpp`: see THIRD_PARTY_NOTICES.md.
+priv fn add_guesses(w: Walk, s: [u8], start: u64, first: u64, mut lattice: Lattice) {
+    let (c, len) = scalar(s, start)
+    let kind = kind_of(w, c)
+    let category = kind.category.to_u64() * 8
+    let flags = w.categories[category]
+    if lattice.nodes.len() > first && flags & format.INVOKE == 0 { return }
+
+    let group_end: u64 = 0
+    if flags & format.GROUP != 0 {
+        let run: u64 = 0
+        let set = kind.set
+        group_end = start + len
+        while group_end < s.len {
+            let (c2, len2) = scalar(s, group_end)
+            let k = kind_of(w, c2)
+            if k.set & set == 0 { break }
+            set = k.set
+            group_end += len2
+            run += 1
+        }
+        if run <= LONGEST_GROUP { add_guess(w, category, start, group_end, mut lattice) }
+    }
+    let end = start + len
+    for _ in 0..w.categories[category + 1].to_u64() {
+        if end == group_end { break }
+        add_guess(w, category, start, end, mut lattice)
+        if end == s.len { break }
+        let (c2, len2) = scalar(s, end)
+        if kind_of(w, c2).set & kind.set == 0 { break }
+        end += len2
+    }
+    if lattice.nodes.len() == first { add_guess(w, category, start, start + len, mut lattice) }
+}
+
+/// The same as Sudachi does it: for each category of the character, and for runs of any length.
+/// Adapted from its `MeCabOovProviderPlugin` and `UTF8InputTextBuilder`: see THIRD_PARTY_NOTICES.md.
+priv fn add_sudachi_guesses(w: Walk, s: [u8], start: u64, first: u64, mut lattice: Lattice) {
+    while lattice.run_end <= start {
+        let set = std.u32.MAX
+        let at = lattice.run_end
+        while at < s.len {
+            let (c, len) = scalar(s, at)
+            set &= kind_of(w, c).set
+            if set == 0 { break }
+            at += len
+        }
+        lattice.run_end = at
+    }
+    let run_end = lattice.run_end
+    let (c, len) = scalar(s, start)
+    let kind = kind_of(w, c)
+    let has_words = lattice.nodes.len() > first
+    let set = if kind.no_start { 0 } else { kind.set }
+    while set != 0 {
+        let category = set.trailing_zeros().to_u64() * 8
+        set &= set - 1
+        let flags = w.categories[category]
+        if has_words && flags & format.INVOKE == 0 { continue }
+        let is_group = flags & format.GROUP != 0
+        if is_group { add_guess(w, category, start, run_end, mut lattice) }
+        let end = start
+        for _ in 0..w.categories[category + 1].to_u64() {
+            if end == run_end { break }
+            let (_, next) = scalar(s, end)
+            end += next
+            if is_group && end == run_end { break }
+            add_guess(w, category, start, end, mut lattice)
+        }
+    }
+    // Something has to be here. The first kind is of the category DEFAULT.
+    if lattice.nodes.len() == first { add_guess(w, std.bytes.load_u32_le(w.kind_table, 0).to_u64() * 8, start, start + len, mut lattice) }
+}
+
+priv fn add_guess(w: Walk, category: u64, start: u64, end: u64, mut lattice: Lattice) {
+    let first = std.bytes.load_u16_le(w.categories, category + 4).to_u64()
+    for i in first..first + std.bytes.load_u16_le(w.categories, category + 6).to_u64() {
+        add_node(w.unknowns, i, start, end, .Unknown, mut lattice)
+    }
+}
+
+/// Adds entry `i` of `Words` or `Unknowns`, not yet joined to anything.
+@inline
+priv fn add_node(words: [u8], i: u64, start: u64, end: u64, origin: Origin, mut lattice: Lattice) {
+    let at = i * format.WORD
+    lattice.nodes.push(Node {
+        start, end, cost: std.bytes.load_i16_le(words, at + 4).to_i64(), word: i.to_u32(), before: NONE, sibling: NONE
+        left: std.bytes.load_u16_le(words, at) & 0x7FFF, right: std.bytes.load_u16_le(words, at + 2)
+        part: std.bytes.load_u16_le(words, at + 6), origin
+    })
+}
+
+/// What `Mode.Search` adds to the cost of a long word: more for one of only kanji. Written to match
+/// the calculation of Kuromoji's search mode, cases and numbers: see THIRD_PARTY_NOTICES.md.
+priv fn compound_penalty(w: Walk, s: [u8], start: u64, end: u64) -> i64 {
+    let (count, kanji, at) = (0i64, true, start)
+    while at < end {
+        let (c, len) = scalar(s, at)
+        // 亜 is as good a kanji as any.
+        if kind_of(w, c).set & kind_of(w, 0x4E9C).set == 0 { kanji = false }
+        count += 1
+        at += len
+    }
+    if kanji && count > 2 { (count - 2) * 3000 } else if count > 7 { (count - 7) * 1700 } else { 0 }
+}
+
+/// The character at `at` and its length. `s` is the text of a `str`, so it's whole.
+@inline
+priv fn scalar(s: [u8], at: u64) -> (u32, u64) {
+    let b = s[at].to_u32()
+    if b < 0x80 { return (b, 1) }
+    if b < 0xE0 { return ((b & 0x1F) << 6 | (s[at + 1].to_u32() & 0x3F), 2) }
+    if b < 0xF0 { return ((b & 0x0F) << 12 | (s[at + 1].to_u32() & 0x3F) << 6 | (s[at + 2].to_u32() & 0x3F), 3) }
+    ((b & 7) << 18 | (s[at + 1].to_u32() & 0x3F) << 12 | (s[at + 2].to_u32() & 0x3F) << 6 | (s[at + 3].to_u32() & 0x3F), 4)
+}

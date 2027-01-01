@@ -1,0 +1,184 @@
+/// Words of your own: reading them, and finding them in a text.
+namespace chinori
+
+/// The dictionary has no such part of speech.
+@derive(Eq, Show)
+pub struct UnknownPartOfSpeech { part_of_speech: str }
+
+/// A line of `Dictionary.add_words` that makes no sense. Lines count from 1.
+@derive(Eq, Show)
+pub struct BadWord { pub line: u64, pub reason: str }
+
+/// A word of your own, for `Dictionary.add_word`.
+pub struct Word {
+    pub surface: str
+    /// In katakana.
+    pub reading: str
+    /// As the dictionary writes it. This default is a proper noun in IPADIC and SudachiDict.
+    pub part_of_speech: str = "名詞,固有名詞,一般,*,*,*"
+    /// Lower is likelier. This default wins against nearly everything.
+    pub cost: i32 = -10000
+}
+
+priv struct Own {
+    word: Word
+    left: u16
+    right: u16
+    part: u16
+    /// The word added after it with the same spelling, or `NONE`.
+    next: u32
+}
+
+/// The own words as a trie, so that a text isn't compared with each of them.
+priv struct OwnTrie {
+    /// From a node and a character, as `edge` packs them, to the next node. Node 0 is the root.
+    edges: Map<u64, u32>
+    /// For each node, the first and the last word that ends there, or `NONE`.
+    ends: Vec<(u32, u32)>
+}
+
+priv fn empty_trie() -> OwnTrie { OwnTrie { edges: Map.new(), ends: [(NONE, NONE)] } }
+
+@inline
+priv fn edge(node: u32, c: u32) -> u64 { node.to_u64() << 32 | c.to_u64() }
+
+/// Adds a word of your own. Of two with the same spelling, the cheaper one wins, or else the one
+/// added first.
+pub fn Dictionary.add_word(mut d: Dictionary, move word: Word) fails { UnknownPartOfSpeech } {
+    let part = find_part(d, word.part_of_speech)?
+    add_own(mut d, move word, part)
+}
+
+/// Adds the words of a CSV, one on each line: surface, reading, part of speech, cost. The last two
+/// can be left out or empty, and are then as in `Word`. A field with a comma goes in double quotes,
+/// as every part of speech does:
+///
+///     ちのり丸,チノリマル
+///     血のり,チノリ,"名詞,一般,*,*,*,*",-5000
+///
+/// Empty lines and those that start with # don't count. If a line is wrong, no word is added.
+pub fn Dictionary.add_words(mut d: Dictionary, csv: str) fails { BadWord } {
+    let words: Vec<(Word, u16)> = []
+    let line: u64 = 0
+    for whole in std.text.lines_views(csv) {
+        line += 1
+        // Spreadsheets start the file with a byte order mark.
+        let l = whole[if line == 1 && whole.starts_with("\u{FEFF}") { 3u64 } else { 0u64 }..]
+        if l.starts_with("#") || l.trim().is_empty() { continue }
+        let word = parse_word(l, line)?
+        // Mostly it's the same as on the line before.
+        let n = words.len()
+        let part = if n > 0 && words[n - 1].0.part_of_speech == word.part_of_speech { words[n - 1].1 } else {
+            find_part(d, word.part_of_speech) catch {
+                UnknownPartOfSpeech { part_of_speech } => { fail BadWord { line, reason: "the dictionary has no part of speech ${part_of_speech}" } },
+            }
+        }
+        words.push((move word, part))
+    }
+    for (word, part) in move words { add_own(mut d, move word, part) }
+}
+
+priv fn parse_word(l: str, line: u64) -> Word fails { BadWord } {
+    let f = fields(l, line)?
+    if f.len() < 2 { fail BadWord { line, reason: "expected a surface and a reading" } }
+    if f.len() > 4 {
+        fail BadWord { line, reason: "expected at most 4 fields, found ${f.len()}; a part of speech goes in double quotes" }
+    }
+    if f[0].is_empty() { fail BadWord { line, reason: "the surface is empty" } }
+    if f[1].is_empty() { fail BadWord { line, reason: "the reading is empty" } }
+    let word = Word { surface: f[0].clone(), reading: f[1].clone() }
+    if f.len() > 2 && !f[2].is_empty() { word.part_of_speech = f[2].clone() }
+    if f.len() > 3 && !f[3].is_empty() {
+        word.cost = std.num.parse_i32(f[3]) catch {
+            std.Malformed { .. } => { fail BadWord { line, reason: "the cost is not a whole number: ${f[3]}" } },
+            std.Overflow { .. } => { fail BadWord { line, reason: "the cost is out of range: ${f[3]}" } },
+        }
+    }
+    word
+}
+
+/// The fields of one line of CSV, without the white space around them. In quotes, "" is a quote.
+priv fn fields(l: str, line: u64) -> Vec<str> fails { BadWord } {
+    let s: [u8] = l
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while true {
+        let end = s.find_byte(at, s.len, ',')
+        let start = at
+        while start < end && (s[start] == ' ' || s[start] == '\t') { start += 1 }
+        if start == end || s[start] != '"' {
+            out.push(l[at..end].trim())
+        } else {
+            let field = ""
+            let from = start + 1
+            while true {
+                let quote = s.find_byte(from, s.len, '"')
+                if quote == s.len { fail BadWord { line, reason: "a quote is not closed" } }
+                field.push(l[from..quote])
+                from = quote + 1
+                if from == s.len || s[from] != '"' { break }
+                field.push("\"")
+                from += 1
+            }
+            end = s.find_byte(from, s.len, ',')
+            if !l[from..end].trim().is_empty() { fail BadWord { line, reason: "text after a closing quote" } }
+            out.push(move field)
+        }
+        if end == s.len { break }
+        at = end + 1
+    }
+    out
+}
+
+priv fn find_part(d: Dictionary, name: str) -> u16 fails { UnknownPartOfSpeech } {
+    let n = std.bytes.load_u32_le(section(d, .Parts), 0).to_u64()
+    for i in 0..n { if part(d, i) == name { return i.to_u16() } }
+    fail UnknownPartOfSpeech { part_of_speech: name.clone() }
+}
+
+priv fn add_own(mut d: Dictionary, move word: Word, part: u16) {
+    if word.surface.is_empty() { return }
+    let s: [u8] = word.surface
+    let node: u32 = 0
+    let at: u64 = 0
+    while at < s.len {
+        let (c, len) = scalar(s, at)
+        let fresh = d.own_trie.ends.len().to_u32()
+        if d.own_trie.edges.lookup(edge(node, c)) is .Some(next) { node = next } else {
+            d.own_trie.edges.insert(edge(node, c), fresh)
+            d.own_trie.ends.push((NONE, NONE))
+            node = fresh
+        }
+        at += len
+    }
+    let i = d.own.len().to_u32()
+    let (first, last) = d.own_trie.ends[node.to_u64()]
+    if last != NONE { d.own[last.to_u64()].next = i }
+    d.own_trie.ends[node.to_u64()] = (if first == NONE { i } else { first }, i)
+    let ids = 4 + part.to_u64() * 4
+    let left = std.bytes.load_u16_le(section(d, .Parts), ids)
+    let right = std.bytes.load_u16_le(section(d, .Parts), ids + 2)
+    d.own.push(Own { word: move word, left, right, part, next: NONE })
+}
+
+/// Adds a node for each own word that starts at `start`; those with the same spelling in the order
+/// they were added, since among equals the first one wins.
+priv fn add_own_nodes(d: Dictionary, s: [u8], start: u64, mut lattice: Lattice) {
+    let node: u32 = 0
+    let at = start
+    while at < s.len {
+        let (c, len) = scalar(s, at)
+        let .Some(next) = d.own_trie.edges.lookup(edge(node, c)) else { return }
+        node = next
+        at += len
+        let (i, _) = d.own_trie.ends[node.to_u64()]
+        while i != NONE {
+            let o = d.own[i.to_u64()]
+            lattice.nodes.push(Node {
+                start, end: at, cost: o.word.cost.to_i64(), word: i
+                before: NONE, sibling: NONE, left: o.left, right: o.right, part: o.part, origin: .Own
+            })
+            i = o.next
+        }
+    }
+}

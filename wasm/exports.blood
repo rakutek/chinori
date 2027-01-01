@@ -1,0 +1,105 @@
+/// What `chinori.js` calls. A handle is a dictionary together with the answer to the last call,
+/// which the host copies out after it knows how long it is.
+namespace chinori_wasm
+
+priv struct Session { dictionary: chinori.Dictionary, answer: std.bytes.Bytes }
+
+/// Reads a dictionary; 0 if it can't be.
+@export("chinori_open")
+pub fn chinori_wasm.open(bytes: [u8]) -> u64 {
+    let d = try { chinori.Dictionary.from_bytes(bytes.to_vec())? } catch { chinori.BadDictionary.NotADictionary | chinori.BadDictionary.Truncated | chinori.BadDictionary.Corrupt => { return 0 } }
+    match std.hot.try_box_new(Session { dictionary: move d, answer: std.bytes.Bytes.with_capacity(0) }) {
+        .Ok(handle) => handle,
+        .Err(_) => 0,
+    }
+}
+
+@export("chinori_close")
+pub fn chinori_wasm.close(handle: u64) { let _ = std.hot.try_box_into_inner<Session>(handle) }
+
+/// Splits `text`, which must be UTF-8, in `Mode.Normal`, or `Middle` for 1 and `Search` for 2. Answers
+/// the length of the answer, a JSON array with an array for each word: surface, part of speech, base
+/// form, normalized form, reading, pronunciation, and "known", "unknown", "own" or "number". It's 0 if
+/// the text or the handle is no good.
+@export("chinori_analyze")
+pub fn chinori_wasm.analyze(handle: u64, text: [u8], mode: u32, join: bool) -> u64 {
+    let s = try { std.bytes.to_str(text)? } catch { std.Malformed { .. } => { return 0 } }
+    std.hot.try_with_box_mut<Session, u64>(handle, { mut x =>
+        let options = chinori.Options { mode: match mode { 1 => .Middle, 2 => .Search, _ => .Normal }, join }
+        let out = std.bytes.Bytes.with_capacity(s.len * 8 + 2)
+        out.push_byte('[')
+        let first = true
+        for m in x.dictionary.analyze(s, options) {
+            if !first { out.push_byte(',') }
+            first = false
+            out.push_byte('[')
+            string(mut out, m.surface)
+            string(mut out, m.part_of_speech)
+            string(mut out, m.base_form)
+            string(mut out, m.normalized_form)
+            if m.reading is .Some(r) { string(mut out, r) } else { out.push_str("null,") }
+            if m.pronunciation is .Some(p) { string(mut out, p) } else { out.push_str("null,") }
+            out.push_str(match m.origin { .Known => "\"known\"]", .Unknown => "\"unknown\"]", .Own => "\"own\"]", .Number => "\"number\"]" })
+        }
+        out.push_byte(']')
+        x.answer = move out
+        x.answer.len()
+    }) ?? 0
+}
+
+priv fn string(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+    out.push_byte(',')
+}
+
+/// Adds a word of your own: the reading and the part of speech may be empty. False if the
+/// dictionary has no such part of speech.
+@export("chinori_add_word")
+pub fn chinori_wasm.add_word(handle: u64, surface: [u8], reading: [u8], part_of_speech: [u8], cost: i32) -> bool {
+    let word = chinori.Word { surface: std.text.from_utf8_lossy(surface), reading: std.text.from_utf8_lossy(reading), cost }
+    if part_of_speech.len > 0 { word.part_of_speech = std.text.from_utf8_lossy(part_of_speech) }
+    std.hot.try_with_box_mut<Session, bool>(handle, { mut x =>
+        try { x.dictionary.add_word(move word)?; true } catch { chinori.UnknownPartOfSpeech { .. } => false }
+    }) ?? false
+}
+
+/// Adds the words of a CSV, which must be UTF-8, as `Dictionary.add_words` does. Answers the length
+/// of the answer, a JSON array: empty, or the line that's wrong and why, and then no word is added.
+/// It's 0 if the text or the handle is no good.
+@export("chinori_add_words")
+pub fn chinori_wasm.add_words(handle: u64, csv: [u8]) -> u64 {
+    let s = try { std.bytes.to_str(csv)? } catch { std.Malformed { .. } => { return 0 } }
+    std.hot.try_with_box_mut<Session, u64>(handle, { mut x =>
+        x.answer.clear()
+        x.answer.push_byte('[')
+        x.dictionary.add_words(s) catch {
+            chinori.BadWord { line, reason } => {
+                x.answer.push_u64(line)
+                x.answer.push_byte(',')
+                std.json.push_str(mut x.answer, reason)
+            },
+        }
+        x.answer.push_byte(']')
+        x.answer.len()
+    }) ?? 0
+}
+
+/// Makes the dictionary's licence the answer, and answers its length.
+@export("chinori_notice")
+pub fn chinori_wasm.notice(handle: u64) -> u64 {
+    std.hot.try_with_box_mut<Session, u64>(handle, { mut x =>
+        x.answer.clear()
+        x.answer.push_str(x.dictionary.notice())
+        x.answer.len()
+    }) ?? 0
+}
+
+/// Copies the answer into `out`, which must be as long as it.
+@export("chinori_answer")
+pub fn chinori_wasm.answer(handle: u64, mut out: [u8]) -> bool {
+    std.hot.try_with_box_mut<Session, bool>(handle, { mut x =>
+        if x.answer.len() != out.len() { return false }
+        for i in 0..out.len() { out[i] = x.answer.view_of()[i] }
+        true
+    }) ?? false
+}

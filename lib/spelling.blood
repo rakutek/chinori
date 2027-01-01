@@ -1,0 +1,50 @@
+/// Characters that the dictionary spells another way: see `chinori.format`, `Spellings`.
+namespace chinori
+
+/// The pairs of a character and its code that spell `c`, or nothing if it has no other spelling.
+priv fn spelling(table: [u8], c: u32) -> [u8] {
+    let n = std.bytes.load_u32_le(table, 0).to_u64()
+    let (low, high) = (0u64, n)
+    while low < high {
+        let middle = (low + high) / 2
+        if std.bytes.load_u16_le(table, 4 + middle * 4).to_u32() < c { low = middle + 1 } else { high = middle }
+    }
+    if low == n || std.bytes.load_u16_le(table, 4 + low * 4).to_u32() != c { return table[0..0] }
+    let pairs = 4 + (n + 1) * 4
+    let from = std.bytes.load_u16_le(table, 6 + low * 4).to_u64()
+    let to = std.bytes.load_u16_le(table, 10 + low * 4).to_u64()
+    table[pairs + from * 4..pairs + to * 4]
+}
+
+/// How many characters `c` is in the dictionary's spelling.
+priv fn spelled_length(table: [u8], c: u32) -> u64 {
+    if is_plain(c) { return 1 }
+    let pairs = spelling(table, c)
+    if pairs.len == 0 { 1 } else { pairs.len / 4 }
+}
+
+/// `text` with full-width digits and the like at half width, and the characters in `Spellings` spelled
+/// as the dictionary does: 株式会社 for ㍿.
+priv fn respell(d: Dictionary, text: str) -> str {
+    let table = section(d, .Spellings)
+    let s: [u8] = text
+    let out = ""
+    // Not SudachiDict.
+    if std.bytes.load_u32_le(table, 0) == 0 {
+        out.push(text)
+        return out
+    }
+    let at: u64 = 0
+    while at < s.len {
+        let (c, len) = scalar(s, at)
+        let pairs = if is_plain(c) { s[0..0] } else { spelling(table, c) }
+        if pairs.len == 0 { std.text.push_scalar(mut out, if c >= 0xFF01 && c <= 0xFF5E { c - 0xFEE0 } else { c }) }
+        for i in 0..pairs.len / 4 { std.text.push_scalar(mut out, std.bytes.load_u16_le(pairs, i * 4).to_u32()) }
+        at += len
+    }
+    out
+}
+
+/// Characters too common to look for, which are always spelled as they are.
+@inline
+priv fn is_plain(c: u32) -> bool { c < 0x80 || c >= 0x3041 && c < 0x309B || c >= 0x30A1 && c < 0x30FF || c >= 0x4E00 && c < 0xA000 }

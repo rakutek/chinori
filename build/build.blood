@@ -1,0 +1,541 @@
+/// Compiles a dictionary in MeCab's source format or SudachiDict's, in UTF-8.
+namespace chinori_build
+
+/// One source file. `text` is its content, `name` only for errors.
+pub struct File { pub name: str, pub text: str }
+
+pub struct Sources {
+    /// The `*.csv`. MeCab's have 13 fields: surface, left id, right id, cost, six fields of part of
+    /// speech, base form, reading, pronunciation. SudachiDict's have 19. Its words name others by
+    /// their number, so its files have to be in the order small, core, notcore.
+    pub words: Vec<File>
+    pub matrix: File
+    pub characters: File
+    pub unknown: File
+    /// The dictionary's licence, which stays with the compiled file.
+    pub notice: str
+}
+
+/// A line that makes no sense, or that needs something the format can't hold.
+@derive(Eq, Show)
+pub struct BadSource { pub file: str, pub line: u64, pub reason: str }
+
+priv struct Entry { surface: str, left: u16, right: u16, cost: i16, part: u16, row: u32 }
+
+/// A line of `Sources.words`. `chars` is the length of its surface.
+priv struct Row { text: str, file: u32, line: u32, chars: u8 }
+
+/// Licences such as Apache 2.0 ask to say that something was changed.
+priv const CONVERTED: str = "The dictionary in this file was converted by chinori to a format of its own, which changes how the data is written and leaves some of it out. The terms of the original dictionary follow.\n\n"
+
+priv const MECAB_FIELDS: u64 = 13
+priv const SUDACHI_FIELDS: u64 = 19
+
+/// The compiled dictionary, for `chinori.Dictionary.from_bytes`.
+pub fn compile(s: Sources) -> Vec<u8> fails { BadSource } {
+    let (matrix, width) = compile_matrix(s.matrix)?
+    let parts = Parts { numbers: Map.new(), ids: [] }
+    let rows: Vec<Row> = []
+    let entries: Vec<Entry> = []
+    let others: Vec<Entry> = []
+    for i in 0..s.words.len() { read_words(s.words[i], i.to_u32(), width, mut parts, mut rows, mut entries, mut others)? }
+    let is_sudachi = rows.len() > 0 && std.text.split(rows[0].text, ",").len() == SUDACHI_FIELDS
+    let (kinds, kind_table, names) = compile_characters(s.characters, is_sudachi)?
+    let (categories, unknowns) = compile_unknown(s.unknown, s.characters, names, width, mut parts)?
+    let (codes, units, order, spellings) = compile_trie(entries, is_sudachi)
+    let all: Vec<Entry> = Vec.with_capacity(rows.len())
+    for i in order { all.push(entries[i.to_u64()].clone()) }
+    for e in others { all.push(e.clone()) }
+    let (words, features) = compile_words(s.words, rows, all, order.len())?
+    let info: Vec<u8> = []
+    let noun = parts.numbers.lookup("名詞,普通名詞,一般,*,*,*")
+    let numeral = parts.numbers.lookup("名詞,数詞,*,*,*,*")
+    let joins = is_sudachi && noun.is_some() && numeral.is_some()
+    info.push_u32_le((if is_sudachi { chinori.format.HAS_SPLITS } else { 0u32 }) | if joins { chinori.format.HAS_JOINS } else { 0u32 })
+    for set in [["KATAKANA"].to_vec(), ["NUMERIC", "KANJINUMERIC"].to_vec(), ["ALPHA", "GREEK", "CYRILLIC"].to_vec()] {
+        info.push_u32_le(if is_sudachi { set_of(names, set) } else { 0u32 })
+    }
+    info.push_u16_le(noun ?? 0u16)
+    info.push_u16_le(numeral ?? 0u16)
+
+    let notice: Vec<u8> = []
+    notice.push_bytes(CONVERTED)
+    notice.push_bytes(s.notice)
+    chinori.format.assemble([codes, kinds, kind_table, categories, unknowns, units, words, features, parts.compile(), matrix, notice, info, spellings])
+}
+
+priv fn bad(f: File, line: u64, reason: str) -> BadSource { BadSource { file: f.name.clone(), line, reason: reason.clone() } }
+
+/// The line without its comment and the white space around it.
+priv fn bare(line: str) -> str {
+    let b: [u8] = line
+    std.text.from_utf8_lossy(b[..b.find_byte(0, b.len, '#')]).trim()
+}
+
+priv fn number(f: File, line: u64, s: str, least: i64, most: i64) -> i64 fails { BadSource } {
+    let n = std.text.parse_i64(s) catch { _ => { fail bad(f, line, "not a number: ${s}") } }
+    if n < least || n > most { fail bad(f, line, "${s} is out of range") }
+    n
+}
+
+/// The numbers of SudachiDict's take half a gigabyte, so this doesn't split them into strings.
+priv fn compile_matrix(f: File) -> (Vec<u8>, u64) fails { BadSource } {
+    let s: [u8] = f.text
+    let out: Vec<u8> = []
+    let (width, line, at) = (0u64, 0u64, 0u64)
+    while at < s.len {
+        line += 1
+        let n: [i64; 3] = [0; 3]
+        let count: u64 = 0
+        while at < s.len && s[at] != '\n' {
+            if s[at] == ' ' || s[at] == '\t' || s[at] == '\r' { at += 1; continue }
+            let minus = s[at] == '-'
+            if minus { at += 1 }
+            let (value, from) = (0i64, at)
+            while at < s.len && s[at] >= '0' && s[at] <= '9' && at - from < 6 {
+                value = value * 10 + (s[at] - '0').to_i64()
+                at += 1
+            }
+            if at == from || count == 3 { fail bad(f, line, "expected: left right cost") }
+            n[count] = if minus { -value } else { value }
+            count += 1
+        }
+        at += 1
+        if width == 0 {
+            if count != 2 || n[0] != n[1] || n[0] < 1 || n[0] > 0x7FFF { fail bad(f, line, "only square matrices are supported") }
+            width = n[0].to_u64()
+            out.push_u32_le(width.to_u32())
+            out.resize_u8(4 + width * width * 2, 0)
+            continue
+        }
+        if count == 0 { continue }
+        if count != 3 { fail bad(f, line, "expected: left right cost") }
+        for i in 0..2u64 { if n[i] < 0 || n[i] >= width.to_i64() { fail bad(f, line, "${n[i]} is out of range") } }
+        if n[2] < -32768 || n[2] > 32767 { fail bad(f, line, "${n[2]} is out of range") }
+        out.put_u16_le(4 + (n[1].to_u64() * width + n[0].to_u64()) * 2, n[2].to_i16().to_u16())
+    }
+    if width == 0 { fail bad(f, 1, "empty") }
+    (out, width)
+}
+
+/// The parts of speech so far, and how many words each has for each pair of context ids.
+priv struct Parts { numbers: Map<str, u16>, ids: Vec<Map<u32, u64>> }
+
+/// The number of the part of speech in fields 4 to 9 (5 to 10 for SudachiDict), and the ids.
+priv fn Parts.number(mut p: Parts, f: File, line: u64, w: [str], first: u64, width: u64) -> (u16, u16, u16) fails { BadSource } {
+    let left = number(f, line, w[1], 0, width.to_i64() - 1)?.to_u16()
+    let right = number(f, line, w[2], 0, width.to_i64() - 1)?.to_u16()
+    let name = "${w[first]},${w[first + 1]},${w[first + 2]},${w[first + 3]},${w[first + 4]},${w[first + 5]}"
+    let n = match p.numbers.lookup(name) {
+        .Some(n) => n,
+        .None => {
+            let n = p.ids.len()
+            if n > 0xFFFF { fail bad(f, line, "too many parts of speech") }
+            p.numbers.insert(name, n.to_u16())
+            p.ids.push(Map.new())
+            n.to_u16()
+        },
+    }
+    let pair = left.to_u32() << 16 | right.to_u32()
+    let count = p.ids[n.to_u64()].lookup(pair) ?? 0u64
+    p.ids[n.to_u64()].insert(pair, count + 1)
+    (n, left, right)
+}
+
+/// `Parts`.
+priv fn Parts.compile(p: Parts) -> Vec<u8> {
+    let n = p.ids.len()
+    let names: Vec<str> = Vec.filled(n, "")
+    for name in p.numbers.keys() { names[(p.numbers.lookup(name) ?? 0u16).to_u64()] = name.clone() }
+    let out: Vec<u8> = []
+    out.push_u32_le(n.to_u32())
+    for ids in p.ids {
+        let (best, most) = (0u32, 0u64)
+        for pair in ids.keys() {
+            let count = ids.lookup(pair) ?? 0u64
+            if count > most || count == most && pair < best { best = pair; most = count }
+        }
+        out.push_u16_le((best >> 16).to_u16())
+        out.push_u16_le((best & 0xFFFF).to_u16())
+    }
+    let text: Vec<u8> = []
+    for name in names {
+        out.push_u32_le(text.len().to_u32())
+        text.push_bytes(name)
+    }
+    out.push_u32_le(text.len().to_u32())
+    out.push_bytes(text)
+    out
+}
+
+/// Reads the words into `entries`, or into `others` if they are only parts of others.
+priv fn read_words(f: File, file: u32, width: u64, mut parts: Parts, mut rows: Vec<Row>, mut entries: Vec<Entry>, mut others: Vec<Entry>) fails { BadSource } {
+    let line: u64 = 0
+    for l in std.text.lines(f.text) {
+        line += 1
+        if l.is_empty() { continue }
+        let w = std.text.split(l, ",")
+        let fields = if rows.len() == 0 { w.len() } else { std.text.split(rows[0].text, ",").len() }
+        if w.len() != MECAB_FIELDS && w.len() != SUDACHI_FIELDS || w.len() != fields {
+            fail bad(f, line, "expected ${if fields == SUDACHI_FIELDS { SUDACHI_FIELDS } else { MECAB_FIELDS }} fields, found ${w.len()}")
+        }
+        let is_sudachi = w.len() == SUDACHI_FIELDS
+        let surface = if is_sudachi { unescape(f, line, w[0])? } else { w[0].clone() }
+        if surface.is_empty() { fail bad(f, line, "no surface") }
+        let chars = scalars(surface).len()
+        if chars > 255 { fail bad(f, line, "a surface is longer than 255 characters") }
+        let row = rows.len().to_u32()
+        let cost = number(f, line, w[3], -32768, 32767)?.to_i16()
+        rows.push(Row { text: l.clone(), file, line: line.to_u32(), chars: chars.to_u8() })
+        if w[1] == "-1" && is_sudachi {
+            w[1] = "0"
+            w[2] = "0"
+            let (part, left, right) = parts.number(f, line, w, 5, width)?
+            others.push(Entry { surface, left, right, cost, part, row })
+        } else {
+            let (part, left, right) = parts.number(f, line, w, if is_sudachi { 5 } else { 4 }, width)?
+            entries.push(Entry { surface, left, right, cost, part, row })
+        }
+    }
+}
+
+/// SudachiDict writes a comma as `\u002c`.
+priv fn unescape(f: File, line: u64, s: str) -> str fails { BadSource } {
+    if !s.contains("\\u") { return s.clone() }
+    let out = ""
+    let first = true
+    for p in std.text.split(s, "\\u") {
+        if first { first = false; out.push(p); continue }
+        let b: [u8] = p
+        if b.len < 4 { fail bad(f, line, "not a character: ${p}") }
+        let braces = b[0] == '{'
+        let end = if braces { b.find_byte(0, b.len, '}') } else { 4u64 }
+        if end == b.len && braces { fail bad(f, line, "not a character: ${p}") }
+        let digits = std.text.from_utf8_lossy(if braces { b[1..end] } else { b[0..end] })
+        std.text.push_scalar(mut out, hex(f, line, "0x${digits}")?.to_u32())
+        out.push(std.text.from_utf8_lossy(if braces { b[end + 1..] } else { b[end..] }))
+    }
+    out
+}
+
+/// `Words` and `Features`, for entries in the order the file has them, the first `in_trie` from the
+/// trie.
+priv fn compile_words(files: [File], rows: [Row], entries: [Entry], in_trie: u64) -> (Vec<u8>, Vec<u8>) fails { BadSource } {
+    let place: Vec<u32> = Vec.filled(rows.len, 0u32)
+    for i in 0..entries.len { place[entries[i].row.to_u64()] = i.to_u32() }
+    let words: Vec<u8> = Vec.with_capacity(entries.len * chinori.format.WORD)
+    let features: Vec<u8> = []
+    let known: Map<Vec<u8>, u32> = Map.new()
+    for i in 0..entries.len {
+        let e = entries[i]
+        let row = rows[e.row.to_u64()]
+        let f = files[row.file.to_u64()]
+        let line = row.line.to_u64()
+        let w = std.text.split(row.text, ",")
+        let bytes = if w.len() == MECAB_FIELDS {
+            feature(f, line, Forms { surface: e.surface.clone(), base: w[10].clone(), reading: w[11].clone(), sound: w[12].clone(), normal: "" })?
+        } else { sudachi_feature(f, line, rows, place, e.surface, w)? }
+        let at = known.lookup(bytes) ?? std.u32.MAX
+        if at == std.u32.MAX {
+            at = features.len().to_u32()
+            features.push_bytes(bytes)
+            known.insert(move bytes, at)
+        }
+        let last = i + 1 >= in_trie || entries[i + 1].surface != e.surface
+        words.push_u16_le(e.left | if last { chinori.format.LAST } else { 0u16 })
+        words.push_u16_le(e.right)
+        words.push_u16_le(e.cost.to_u16())
+        words.push_u16_le(e.part)
+        words.push_u32_le(at)
+    }
+    (words, features)
+}
+
+priv fn sudachi_feature(f: File, line: u64, rows: [Row], place: [u32], surface: str, w: [str]) -> Vec<u8> fails { BadSource } {
+    let base = unescape(f, line, w[4])?
+    if w[13] != "*" {
+        let r = number(f, line, w[13], 0, rows.len.to_i64() - 1)?.to_u64()
+        base = unescape(f, line, std.text.split(rows[r].text, ",")[4])?
+    }
+    let normal = unescape(f, line, w[12])?
+    let reading = unescape(f, line, w[11])?
+    let out = feature(f, line, Forms {
+        surface: surface.clone(), base: base.clone(), sound: reading.clone(), reading
+        normal: if normal == base { "" } else { normal }
+    })?
+    // Text can spell these in other ways, GitHub for github, and the dictionary's is the better.
+    if base == surface && folds(surface) { out = spelled_out(f, line, out, base)? }
+    if w[15] == "*" && w[16] == "*" { return out }
+    // No word has the longer parts without the shorter ones.
+    out[0] = out[0] | chinori.format.SPLIT
+    push_parts(f, line, rows, place, surface, if w[15] == "*" { w[16] } else { w[15] }, mut out)?
+    if w[16] == w[15] || w[15] == "*" { out[0] = out[0] | chinori.format.MIDDLE_IS_SPLIT } else if w[16] != "*" {
+        out[0] = out[0] | chinori.format.MIDDLE
+        push_parts(f, line, rows, place, surface, w[16], mut out)?
+    }
+    out
+}
+
+/// Adds the words with these numbers, the parts of `surface`.
+priv fn push_parts(f: File, line: u64, rows: [Row], place: [u32], surface: str, numbers: str, mut out: Vec<u8>) fails { BadSource } {
+    let parts = std.text.split(numbers, "/")
+    if parts.len() > 255 { fail bad(f, line, "more than 255 parts") }
+    let chars: u64 = 0
+    out.push(parts.len().to_u8())
+    for p in parts {
+        let r = number(f, line, p, 0, rows.len.to_i64() - 1)?.to_u64()
+        out.push(rows[r].chars)
+        out.push_u32_le(place[r])
+        chars += rows[r].chars.to_u64()
+    }
+    if chars != scalars(surface).len() { fail bad(f, line, "the parts aren't as long as the whole") }
+}
+
+/// The feature with its base form written out.
+priv fn spelled_out(f: File, line: u64, feature: [u8], base: str) -> Vec<u8> fails { BadSource } {
+    let out: Vec<u8> = [feature[0] & ~chinori.format.BASE_IS_SURFACE]
+    let b: [u8] = base
+    push_form(f, line, b, mut out)?
+    out.push_bytes(feature[1..])
+    out
+}
+
+priv struct Forms { surface: str, base: str, reading: str, sound: str, normal: str }
+
+/// See `chinori.format.BASE_IS_SURFACE`.
+priv fn feature(f: File, line: u64, x: Forms) -> Vec<u8> fails { BadSource } {
+    let out: Vec<u8> = [0]
+    let flags: u8 = 0
+    if x.base == x.surface || x.base == "*" { flags |= chinori.format.BASE_IS_SURFACE } else {
+        let b: [u8] = x.base
+        push_form(f, line, b, mut out)?
+    }
+    let (r, r_kana) = kana(x.reading)
+    if r_kana { flags |= chinori.format.KANA_READING }
+    push_form(f, line, r, mut out)?
+    if x.sound == x.reading { flags |= chinori.format.SAME_SOUND } else {
+        let (p, p_kana) = kana(x.sound)
+        if p_kana { flags |= chinori.format.KANA_SOUND }
+        push_form(f, line, p, mut out)?
+    }
+    if !x.normal.is_empty() {
+        flags |= chinori.format.NORMAL
+        let n: [u8] = x.normal
+        push_form(f, line, n, mut out)?
+    }
+    out[0] = flags
+    out
+}
+
+priv fn push_form(f: File, line: u64, b: [u8], mut out: Vec<u8>) fails { BadSource } {
+    if b.len > 0xFFFF { fail bad(f, line, "a form is longer than 65535 bytes") }
+    if b.len < 255 { out.push(b.len.to_u8()) } else {
+        out.push(255)
+        out.push_u16_le(b.len.to_u16())
+    }
+    out.push_bytes(b)
+}
+
+/// One byte for each katakana, or the text as it is if there's anything else in it.
+priv fn kana(s: str) -> (Vec<u8>, bool) {
+    let out: Vec<u8> = []
+    for c in scalars(s) {
+        if c < 0x30A1 || c > 0x30FC {
+            let whole: Vec<u8> = []
+            whole.push_bytes(s)
+            return (whole, false)
+        }
+        out.push((c - 0x3000).to_u8())
+    }
+    (out, true)
+}
+
+priv fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < s.len {
+        out.push(std.text.scalar_at(s, at))
+        at += std.text.scalar_len(s.byte(at))
+    }
+    out
+}
+
+/// The categories of `char.def`: a kind for each character, the table of kinds, and the names.
+/// SudachiDict's also has ALL, for characters that go with any other, and marks for where no guess
+/// may start or end. This leaves out the second one, which only U+200C and U+200D have.
+priv fn compile_characters(f: File, is_sudachi: bool) -> (Vec<u8>, Vec<u8>, Vec<str>) fails { BadSource } {
+    let names: Vec<str> = []
+    // First the definitions, which may come after the mappings.
+    let line: u64 = 0
+    for l in std.text.lines(f.text) {
+        line += 1
+        let w = std.text.split_whitespace(bare(l))
+        if w.len() == 0 || w[0].starts_with("0x") { continue }
+        if w.len() != 4 { fail bad(f, line, "expected: name invoke group length") }
+        if names.len() == 32 { fail bad(f, line, "more than 32 categories") }
+        names.push(w[0].clone())
+    }
+    let default = index_of(names, "DEFAULT")
+    if default == names.len() { fail bad(f, 1, "no category DEFAULT") }
+    if index_of(names, "SPACE") == names.len() { fail bad(f, 1, "no category SPACE") }
+
+    let table: Vec<(u32, u32)> = [(default.to_u32(), 1u32 << default.to_u32())]
+    let kinds: Vec<u8> = Vec.filled(0x10000, 0u8)
+    line = 0
+    for l in std.text.lines(f.text) {
+        line += 1
+        let w = std.text.split_whitespace(bare(l))
+        if w.len() == 0 || !w[0].starts_with("0x") { continue }
+        if w.len() < 2 { fail bad(f, line, "no category") }
+        let ends = std.text.split(w[0], "..")
+        let from = hex(f, line, ends[0])?
+        // Everything past the BMP is DEFAULT.
+        if from > 0xFFFF { continue }
+        let to = if ends.len() == 2 { hex(f, line, ends[1])? } else { from }
+        let (category, set, no_start) = (0u32, 0u32, 0u32)
+        for i in 1..w.len() {
+            if w[i] == "ALL" {
+                category = default.to_u32()
+                for n in 0..names.len() { if names[n] != "SPACE" { set |= 1u32 << n.to_u32() } }
+                continue
+            }
+            if w[i] == "NOOOVBOW" { no_start = chinori.format.NO_START; continue }
+            if w[i] == "NOOOVEOW" { continue }
+            let c = index_of(names, w[i])
+            if c == names.len() { fail bad(f, line, "no category ${w[i]}") }
+            if i == 1 { category = c.to_u32() }
+            set |= 1u32 << c.to_u32()
+        }
+        for c in from..std.num.min(to, 0xFFFF) + 1 {
+            // Only marks: the characters keep the categories they have.
+            let kind = if set == 0 { table[kinds[c].to_u64()] } else { (category, set) }
+            // In SudachiDict's a character has the categories of all its lines: 々 is a symbol and kanji.
+            if is_sudachi && kinds[c] != 0 {
+                let old = table[kinds[c].to_u64()]
+                kind = (old.0 | kind.0 & chinori.format.NO_START, old.1 | kind.1)
+            }
+            kind.0 |= no_start
+            let k: u64 = 0
+            while k < table.len() && table[k] != kind { k += 1 }
+            if k == 256 { fail bad(f, line, "more than 256 combinations of categories") }
+            if k == table.len() { table.push(kind) }
+            kinds[c] = k.to_u8()
+        }
+    }
+    if is_sudachi {
+        let as_mapped = kinds.clone()
+        for c in 0..0x10000u64 { kinds[c] = as_mapped[fold(c.to_u32()).to_u64()] }
+        for (c, spelling) in spellings_of() {
+            // Those with characters of several kinds, such as ㈱ for (株), keep their own.
+            let kind = as_mapped[spelling[0].to_u64()]
+            let same = for s in spelling { if as_mapped[s.to_u64()] != kind { break false } } else { true }
+            if same { kinds[c.to_u64()] = kind }
+        }
+    }
+    let kind_table: Vec<u8> = []
+    for (category, set) in table {
+        kind_table.push_u32_le(category)
+        kind_table.push_u32_le(set)
+    }
+    (kinds, kind_table, names)
+}
+
+priv fn hex(f: File, line: u64, s: str) -> u64 fails { BadSource } {
+    let n: u64 = 0
+    let b: [u8] = s
+    if b.len < 3 || b.len > 8 || !s.starts_with("0x") { fail bad(f, line, "not a character: ${s}") }
+    for d in b[2..] {
+        n = n * 16 + if d >= '0' && d <= '9' { (d - '0').to_u64() } else if d >= 'A' && d <= 'F' { (d - 'A').to_u64() + 10 }
+            else if d >= 'a' && d <= 'f' { (d - 'a').to_u64() + 10 } else { fail bad(f, line, "not a character: ${s}") }
+    }
+    n
+}
+
+priv fn index_of(names: [str], name: str) -> u64 {
+    for i in 0..names.len { if names[i] == name { return i } }
+    names.len
+}
+
+/// The set of these categories, those that there are.
+priv fn set_of(names: [str], wanted: [str]) -> u32 {
+    let set: u32 = 0
+    for w in wanted {
+        let i = index_of(names, w)
+        if i < names.len { set |= 1u32 << i.to_u32() }
+    }
+    set
+}
+
+/// What to guess for each category: `Categories` and `Unknowns`.
+priv fn compile_unknown(f: File, characters: File, names: [str], width: u64, mut parts: Parts) -> (Vec<u8>, Vec<u8>) fails { BadSource } {
+    let guesses: Vec<Vec<u8>> = []
+    for _ in names { guesses.push([]) }
+    let line: u64 = 0
+    for l in std.text.lines(f.text) {
+        line += 1
+        if l.is_empty() { continue }
+        let w = std.text.split(l, ",")
+        if w.len() < 10 { fail bad(f, line, "expected at least 10 fields") }
+        let c = index_of(names, w[0])
+        if c == names.len { fail bad(f, line, "no category ${w[0]}") }
+        let (part, left, right) = parts.number(f, line, w, 4, width)?
+        let cost = number(f, line, w[3], -32768, 32767)?.to_i16()
+        guesses[c].push_u16_le(left)
+        guesses[c].push_u16_le(right)
+        guesses[c].push_u16_le(cost.to_u16())
+        guesses[c].push_u16_le(part)
+        guesses[c].push_u32_le(0)
+    }
+    let categories: Vec<u8> = []
+    let unknowns: Vec<u8> = []
+    line = 0
+    for l in std.text.lines(characters.text) {
+        line += 1
+        let w = std.text.split_whitespace(bare(l))
+        if w.len() == 0 || w[0].starts_with("0x") { continue }
+        let c = index_of(names, w[0])
+        if guesses[c].len() == 0 { fail bad(f, 1, "nothing for category ${w[0]}") }
+        let invoke = number(characters, line, w[1], 0, 1)?.to_u8()
+        let group = number(characters, line, w[2], 0, 1)?.to_u8()
+        categories.push(invoke * chinori.format.INVOKE + group * chinori.format.GROUP)
+        categories.push(number(characters, line, w[3], 0, 255)?.to_u8())
+        categories.push_u16_le(0)
+        categories.push_u16_le((unknowns.len() / chinori.format.WORD).to_u16())
+        categories.push_u16_le((guesses[c].len() / chinori.format.WORD).to_u16())
+        unknowns.push_bytes(guesses[c])
+    }
+    (categories, unknowns)
+}
+
+/// How SudachiDict spells the character: half-width unless it's kana, and in lower case. It is the
+/// character itself if `SPELLINGS` has it. Adapted from Sudachi's `DefaultInputTextPlugin`: see
+/// THIRD_PARTY_NOTICES.md.
+priv fn fold(c: u32) -> u32 {
+    if c == 0x3000 { return 0x20 }
+    if c >= 0xFF01 && c <= 0xFF5E { return std.text.lower_char(std.text.Char(c - 0xFEE0)) }
+    if c >= 0xFF61 && c <= 0xFF9D { return std.text.scalar_at(HALF_WIDTH, (c - 0xFF61).to_u64() * 3) }
+    if c >= 0xD800 && c < 0xE000 { return c }
+    let l: u32 = std.text.lower_char(std.text.Char(c))
+    if l > 0xFFFF { c } else { l }
+}
+
+/// What U+FF61 to U+FF9D are at full width.
+priv const HALF_WIDTH: str = "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン"
+
+/// `SPELLINGS`, in the order of the characters.
+priv fn spellings_of() -> Vec<(u32, Vec<u32>)> {
+    let out: Vec<(u32, Vec<u32>)> = []
+    for s in std.text.split(SPELLINGS, "|") {
+        let whole = scalars(if s.starts_with("\n") { s[1..].clone() } else { s.clone() })
+        if whole.len() > 1 { out.push((whole[0], whole.slice(1, whole.len()))) }
+    }
+    out
+}
+
+/// Whether text can spell `s` with characters that fold to its own.
+priv fn folds(s: str) -> bool {
+    for c in scalars(s) {
+        if c > 0x20 && c < 0x7F || c >= 0x30A1 && c <= 0x30FC || c == 0x3001 || c == 0x3002 || c == 0x300C || c == 0x300D || c < 0x3000 && std.text.upper_char(std.text.Char(c)) != c { return true }
+    }
+    false
+}

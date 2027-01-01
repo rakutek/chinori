@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<title>血のり chinori デモ</title>
+<meta name="claude:search" content="日本語の文を単語に分け、品詞、基本形、読みを表示する形態素解析のデモ。文を入力すると、ふりがな付きの単語が品詞ごとの色で並ぶ。検索用の分割と、自分の単語の追加も試せる。赤い地に白い文字の1画面。Japanese tokenizer, like MeCab or kagome.">
+<meta name="viewport" content="width=device-width">
+<style>
+:root{color-scheme:light dark;--field:light-dark(#b80f2e,#7d0a20);--on:#fff;--bg:light-dark(#fff,#170a0d);--ink:light-dark(#23090f,#f8e9ec);--line:light-dark(#e6c9cf,#4b242c);--soft:light-dark(#fbeef0,#2a1318)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 "Zen Kaku Gothic New","Hiragino Sans","Noto Sans JP",sans-serif;overflow-x:clip}
+header,main{padding:28px max(5vw,16px,(100vw - 1100px)/2)}
+header{background:var(--field);color:var(--on)}
+h1{font-size:clamp(32px,6vw,48px);line-height:1.05;margin-block:0 6px}
+p{margin-block:0 16px;max-width:60ch}
+textarea,input,button,select{font:inherit;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);padding:9px 12px;min-height:44px}
+textarea{display:block;width:100%;font-size:19px;resize:vertical;border:0}
+:focus-visible{outline:3px solid #ffb3c0;outline-offset:2px}
+.row{display:flex;flex-wrap:wrap;gap:10px;margin-block:12px 0;align-items:center}
+button{cursor:pointer}label.check{display:flex;gap:8px;align-items:center;min-height:44px;cursor:pointer}
+label.check input{width:20px;min-height:20px;accent-color:#ff8fa3}
+#words{display:flex;flex-wrap:wrap;gap:8px 6px;padding:0;margin-block:0 12px;list-style:none}
+#words button{display:grid;justify-items:center;padding:6px 10px;border:0;border-bottom:4px solid var(--c);background:var(--soft);line-height:1.3}
+#words button[aria-pressed=true]{background:var(--c);color:#fff}
+#words small{font-size:13px;min-height:17px}#words b{font-size:21px;font-weight:500}#words i{font-style:normal;font-size:13px}
+dl{display:grid;grid-template-columns:7em minmax(0,1fr);gap:4px 12px;border-top:1px solid var(--line);padding-top:14px;margin-block:0 24px}
+dt{opacity:.75}dd{margin:0;overflow-wrap:anywhere}
+form{border-top:1px solid var(--line);padding-block:16px}#csv{font-size:15px;border:1px solid var(--line)}h2{font-size:19px;margin:0 0 4px}
+#licences{border-top:1px solid var(--line);padding-block:16px}summary{cursor:pointer;padding-block:10px}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;overflow-x:auto}
+progress{width:100%;accent-color:#b80f2e}
+</style></head><body>
+<header>
+<h1>血のり chinori</h1>
+<p>Bloodで書いた形態素解析です。辞書ごとこのページの中で動き、入力した文はどこにも送りません。</p>
+<textarea id="text" rows="3" aria-label="解析する文" spellcheck="false">関西国際空港から東京に着いて、すぐに自然言語処理の勉強会へ向かった。</textarea>
+<div class="row"><label class="check"><input type="checkbox" id="search"> 長い複合語も分ける（検索用）</label>
+<span id="samples" class="row" style="margin:0"></span></div>
+</header>
+<main>
+<div id="loading"><p id="status" role="status">辞書を読み込んでいます（18MB）</p><progress id="bar" max="1" value="0"></progress></div>
+<div id="result" hidden>
+<ul id="words"></ul><p id="time" role="status"></p>
+<dl id="detail"></dl>
+<form id="own"><h2>自分の単語を足す</h2><p>辞書にない名前や専門用語を登録すると、1語として扱います。</p>
+<div class="row"><input id="surface" placeholder="単語（例: 生成AI）" aria-label="単語" required><input id="reading" placeholder="読み（例: セイセイエーアイ）" aria-label="読み（カタカナ）" required><button>足す</button></div></form>
+<form id="many"><h2>CSVからまとめて足す</h2><p>1行に1語、表記、読み、品詞、コストの順に書きます。品詞とコストは省略できます。</p>
+<textarea id="csv" rows="3" aria-label="単語のCSV" spellcheck="false" required>血のり,チノリ
+海苔巻き丸,ノリマキマル,"名詞,固有名詞,一般,*,*,*",-9000</textarea>
+<div class="row"><button>まとめて足す</button><span id="added" role="status"></span></div></form>
+</div>
+<section id="licences"><h2>ライセンス</h2>
+<p>chinoriは個人が作った非公式のもので、MeCabやSudachi、その開発元とは関係がありません。コードはMITで、MeCabやSudachiをもとにした部分には元のライセンスも適用されます。</p></section>
+</main>
+<script type="module">
+import { Chinori } from "./chinori.js";
+const $ = (id) => document.getElementById(id);
+const COLORS = { 名詞: "#c2183c", 動詞: "#1f6fb5", 形容詞: "#b35a00", 副詞: "#8a5a00", 助詞: "#6d7480", 助動詞: "#7b4fb0", 記号: "#9a9a9a" };
+const SAMPLES = { すもも: "すもももももももものうち", 猫: "吾輩は猫である。名前はまだ無い。", 長い語: "東京都立大学大学院入学試験" };
+let c, picked = 0;
+const el = (tag, text) => Object.assign(document.createElement(tag), { textContent: text });
+const hiragana = (s) => s.replace(/[ァ-ヶ]/g, (k) => String.fromCharCode(k.charCodeAt(0) - 0x60));
+
+function detail(m) {
+  const [pos, ...rest] = m.partOfSpeech.split(",");
+  const rows = [["単語", m.surface], ["品詞", [pos, ...rest.slice(0, 3).filter((x) => x !== "*")].join("、")],
+    ["活用", rest.slice(3).filter((x) => x !== "*").join("、") || "なし"], ["基本形", m.baseForm],
+    ...(m.normalizedForm === m.baseForm ? [] : [["正規化", m.normalizedForm]]),
+    ["読み", m.reading ?? "辞書にない単語です"], ["発音", m.pronunciation ?? "辞書にない単語です"]];
+  $("detail").replaceChildren(...rows.flatMap(([k, v]) => [el("dt", k), el("dd", v)]));
+}
+function draw() {
+  const text = $("text").value, t0 = performance.now();
+  const found = c.analyze(text, { mode: $("search").checked ? "search" : "normal" });
+  const ms = performance.now() - t0;
+  picked = Math.min(picked, Math.max(found.length - 1, 0));
+  // A long text is analysed whole, but only its start is drawn.
+  $("words").replaceChildren(...found.slice(0, 400).map((m, i) => {
+    const b = el("button", ""), li = el("li", "");
+    const pos = m.partOfSpeech.split(",")[0];
+    b.style.setProperty("--c", COLORS[pos] ?? "#4a7a78");
+    b.setAttribute("aria-pressed", i === picked);
+    b.append(el("small", m.reading && /\p{Script=Han}/u.test(m.surface) ? hiragana(m.reading) : ""), el("b", m.surface), el("i", pos));
+    b.onclick = () => { picked = i; detail(m); for (const x of $("words").querySelectorAll("button")) x.setAttribute("aria-pressed", x === b); };
+    li.append(b); return li;
+  }));
+  $("time").textContent = `${found.length}語、${ms.toFixed(1)}ミリ秒${found.length > 400 ? "（はじめの400語を表示）" : ""}`;
+  if (found.length) detail(found[picked]); else $("detail").replaceChildren();
+}
+async function bytes(url, total, onProgress) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`${url}: ${r.status}`);
+  const parts = []; let got = 0;
+  for (const reader = r.body.getReader(); ;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value); got += value.length; onProgress?.(got / total);
+  }
+  return new Uint8Array(await new Blob(parts).arrayBuffer());
+}
+function licence(name, text) {
+  const d = el("details", "");
+  d.append(el("summary", name), el("pre", text)); $("licences").append(d);
+}
+// Apart from the rest, so that they can be read even if the dictionary doesn't load.
+bytes("./licenses.txt").then((b) => {
+  for (const part of new TextDecoder().decode(b).split(/^=== /m).slice(1)) {
+    const end = part.indexOf("\n");
+    licence(part.slice(0, end), part.slice(end + 1));
+  }
+}).catch((e) => $("licences").append(el("p", `ライセンスを読み込めませんでした: ${e.message}`)));
+try {
+  const [wasm, dictionary] = await Promise.all([bytes("./chinori.wasm"), bytes("./ipadic.bin", 17748784, (x) => { $("bar").value = x; })]);
+  c = new Chinori(await WebAssembly.compile(wasm), dictionary);
+  for (const [name, s] of Object.entries(SAMPLES)) {
+    const b = el("button", name); b.type = "button"; b.onclick = () => { $("text").value = s; picked = 0; draw(); }; $("samples").append(b);
+  }
+  licence("辞書（IPADIC）", c.notice);
+  $("text").addEventListener("input", draw); $("search").addEventListener("change", draw);
+  $("own").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const surface = $("surface").value.trim(), reading = $("reading").value.trim();
+    if (!surface) return;
+    c.addWord({ surface, reading });
+    if (!$("text").value.includes(surface)) $("text").value = `${surface}を足しました。`;
+    e.target.reset(); draw();
+  });
+  $("many").addEventListener("submit", (e) => {
+    e.preventDefault();
+    try { c.addWords($("csv").value); $("added").textContent = "足しました。"; draw(); } catch (x) { $("added").textContent = x.line ? `${x.line}行目に誤りがあります（${x.message.split(": ").slice(2).join(": ")}）。1語も足していません。` : x.message; }
+  });
+  $("loading").hidden = true; $("result").hidden = false; draw();
+} catch (e) { $("status").textContent = `読み込めませんでした: ${e.message}`; $("bar").hidden = true; }
+</script></body></html>

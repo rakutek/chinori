@@ -1,0 +1,295 @@
+/// What Sudachi does after the search: it joins numerals, and katakana around a part it had to guess.
+///
+/// Adapted from Sudachi's `JoinNumericPlugin`, `NumericParser` and `JoinKatakanaOovPlugin`, rewritten in
+/// Blood. Copyright (c) 2021 Works Applications Co., Ltd., Apache License 2.0: see
+/// THIRD_PARTY_NOTICES.md.
+namespace chinori
+
+/// The part of `Info` this needs.
+@derive(Copy)
+priv struct Joins { katakana: u32, numerals: u32, noun: u16, numeral: u16 }
+
+/// Nothing if the dictionary isn't one to join words with.
+priv fn joins(d: Dictionary) -> Option<Joins> {
+    let info = section(d, .Info)
+    if std.bytes.load_u32_le(info, 0) & format.HAS_JOINS == 0 { return .None }
+    .Some(Joins {
+        katakana: std.bytes.load_u32_le(info, 4), numerals: std.bytes.load_u32_le(info, 8)
+        noun: std.bytes.load_u16_le(info, 16), numeral: std.bytes.load_u16_le(info, 18)
+    })
+}
+
+/// Whether all characters of `t` are of a category in `set`. Own words stay what they are.
+priv fn is_all(w: Walk, s: [u8], t: Token, set: u32) -> bool {
+    if t.origin is .Own { return false }
+    let (shared, at) = (set, t.start)
+    while at < t.end && shared != 0 {
+        let (c, len) = scalar(s, at)
+        shared &= kind_of(w, c).set
+        at += len
+    }
+    shared != 0
+}
+
+/// Joins what makes a number: 二 and 十, or 1 and , and 000.
+priv fn join_numerals(d: Dictionary, w: Walk, j: Joins, text: str, mut path: Vec<Token>) {
+    let found = for t in path { if is_all(w, text, t, j.numerals) { break true } } else { false }
+    if !found { return }
+    let out: Vec<Token> = Vec.with_capacity(path.len())
+    // Once a comma or a point turns out not to belong to a number, as in 1,2 or 1.2.3, neither do
+    // the next ones, until something else comes.
+    let marks = Marks { comma: true, point: true }
+    let i: u64 = 0
+    while i < path.len() {
+        let next = i + 1
+        if !belongs(w, j, text, path[i], marks) {
+            let c = mark(text, path[i])
+            if c != ',' { marks.comma = true }
+            if c != '.' { marks.point = true }
+            out.push(path[i])
+        } else {
+            let number = Number.new()
+            let (end, refused) = (i, false)
+            while end < path.len() && (end == i || path[end - 1].end == path[end].start) && belongs(w, j, text, path[end], marks) {
+                if !number.add_text(written(d, path[end], text)) { refused = true; break }
+                end += 1
+            }
+            if refused && number.problem == .Comma && marks.comma { marks.comma = false; continue }
+            if refused && number.problem == .Point && marks.point { marks.point = false; continue }
+            // What can't be read as one number stays as it is.
+            next = if refused { end + 1 } else { end }
+            let last = i
+            if !refused {
+                let c = mark(text, path[end - 1])
+                // A comma or a point after a number doesn't belong to it.
+                if number.finish() { last = end }
+                else if number.problem == .Comma && c == ',' || number.problem == .Point && c == '.' { last = end - 1 }
+            }
+            if last > i + 1 && path[i].part == j.numeral {
+                out.push(Token { start: path[i].start, end: path[last - 1].end, origin: .Number, part: j.numeral, word: 0 })
+                i = last
+            }
+            for k in i..next { out.push(path[k]) }
+        }
+        i = next
+        if i < path.len() && path[i - 1].end != path[i].start { marks = Marks { comma: true, point: true } }
+    }
+    path = move out
+}
+
+/// Whether commas and points can belong to a number here.
+@derive(Copy)
+priv struct Marks { comma: bool, point: bool }
+
+priv fn belongs(w: Walk, j: Joins, text: str, t: Token, marks: Marks) -> bool {
+    let c = mark(text, t)
+    c == ',' && marks.comma || c == '.' && marks.point || is_all(w, text, t, j.numerals)
+}
+
+/// `,` or `.` if that's all `t` is, in either width, and otherwise 0.
+priv fn mark(text: str, t: Token) -> u32 {
+    let (c, len) = scalar(text, t.start)
+    if t.start + len != t.end || t.origin is .Own { return 0 }
+    if c == ',' || c == 0xFF0C { ',' } else if c == '.' || c == 0xFF0E { '.' } else { 0 }
+}
+
+/// Joins a run of katakana if the dictionary doesn't have all of it, or has only bits of one or two
+/// characters: ヴァル and カン.
+priv fn join_katakana(d: Dictionary, w: Walk, j: Joins, text: str, lattice: Lattice, mut path: Vec<Token>) {
+    let out: Vec<Token> = Vec.with_capacity(path.len())
+    let i: u64 = 0
+    while i < path.len() {
+        let end = i
+        let guessed = false
+        while end < path.len() && (end == i || path[end - 1].end == path[end].start) && is_all(w, text, path[end], j.katakana) {
+            if path[end].origin is .Unknown || characters(w, text, path[end]) < 3 { guessed = true }
+            end += 1
+        }
+        // A word doesn't start with ー or ャ.
+        let from = i
+        while from < end && guessed {
+            let (c, _) = scalar(text, path[from].start)
+            if !kind_of(w, c).no_start { break }
+            from += 1
+        }
+        let join = guessed && end - from > 1
+        for k in i..if join { from } else { std.num.max(end, i + 1) } { out.push(path[k]) }
+        if join { out.push(likeliest(d, w, j, lattice, path[from].start, path[end - 1].end)) }
+        i = std.num.max(end, i + 1)
+    }
+    path = move out
+}
+
+/// The cheapest word or guess the search found from `start` to `end`, the first of equals, or else
+/// a noun.
+priv fn likeliest(d: Dictionary, w: Walk, j: Joins, lattice: Lattice, start: u64, end: u64) -> Token {
+    let best = Token { start, end, origin: .Unknown, part: j.noun, word: 0 }
+    let least = std.i64.MAX
+    let at = lattice.ends[end]
+    while at != NONE {
+        let n = lattice.nodes[at.to_u64()]
+        let i = n.word.to_u64()
+        let cost = match n.origin {
+            .Known => std.bytes.load_i16_le(w.words, i * format.WORD + 4).to_i64(),
+            .Unknown => std.bytes.load_i16_le(w.unknowns, i * format.WORD + 4).to_i64(),
+            .Own => d.own[i].word.cost.to_i64(),
+            .Number => std.i64.MAX,
+        }
+        if n.start == start && cost <= least {
+            best = Token { start, end, origin: n.origin, part: n.part, word: n.word }
+            least = cost
+        }
+        at = n.sibling
+    }
+    best
+}
+
+/// How long `t` is in the dictionary's spelling.
+priv fn characters(w: Walk, s: [u8], t: Token) -> u64 {
+    let (count, at) = (0u64, t.start)
+    while at < t.end {
+        let (c, len) = scalar(s, at)
+        count += spelled_length(w.spellings, c)
+        at += len
+    }
+    count
+}
+
+@derive(Copy, Eq)
+priv enum Problem { Comma, Point, Other }
+
+/// Reads a number as it's written in Japanese: 二十七, 1,000, 3.5億, 三億二千万.
+priv struct Number {
+    /// What ends with 万 and the like so far, what ends with 十, 百 or 千 since, and the digits since.
+    total: Decimal
+    below: Decimal
+    digits: Decimal
+    /// Digits since the last comma, if there was one, or unit.
+    group: u64
+    after_comma: bool
+    after_point: bool
+    has_point: bool
+    problem: Problem
+}
+
+/// `digits` times ten to the power of `exponent`. No digits at all is different from zero.
+priv struct Decimal { digits: str, exponent: i64 }
+
+priv fn Number.new() -> Number {
+    Number {
+        total: Decimal { digits: "", exponent: 0 }, below: Decimal { digits: "", exponent: 0 }, digits: Decimal { digits: "", exponent: 0 }
+        group: 0, after_comma: false, after_point: false, has_point: false, problem: .Other
+    }
+}
+
+/// False if `text` can't come next, and then `problem` says why.
+priv fn Number.add_text(mut n: Number, text: str) -> bool {
+    let at: u64 = 0
+    while at < text.len {
+        let (c, len) = scalar(text, at)
+        if !n.add(c) { return false }
+        at += len
+    }
+    true
+}
+
+priv fn Number.add(mut n: Number, c: u32) -> bool {
+    n.problem = .Other
+    if c == ',' || c == 0xFF0C {
+        if !n.is_grouped() { n.problem = .Comma; return false }
+        n.after_comma = true
+        n.group = 0
+        return true
+    }
+    if c == '.' || c == 0xFF0E {
+        n.after_point = true
+        if n.digits.digits.is_empty() { n.problem = .Point; return false }
+        if n.after_comma && !n.is_grouped() { n.problem = .Comma; return false }
+        if n.has_point { n.problem = .Point; return false }
+        n.has_point = true
+        n.after_comma = false
+        return true
+    }
+    let (digit, zeros) = match_numeral(c)
+    if digit < 10 {
+        std.text.push_u64(mut n.digits.digits, digit)
+        if n.has_point { n.digits.exponent -= 1 }
+        n.group += 1
+        n.after_point = false
+        return true
+    }
+    if zeros == 0 { return false }
+    if zeros < 4 {
+        // 十 alone is one ten.
+        if n.digits.digits.is_empty() { n.digits.digits.push("1") }
+        n.digits.exponent += zeros
+        if !n.below.add(n.digits) { return false }
+    } else {
+        if !n.below.add(n.digits) || n.below.digits.is_empty() { return false }
+        n.below.exponent += zeros
+        if !n.total.add(n.below) { return false }
+        n.below = Decimal { digits: "", exponent: 0 }
+    }
+    n.digits = Decimal { digits: "", exponent: 0 }
+    n.group = 0
+    n.after_comma = false
+    n.has_point = false
+    true
+}
+
+/// Whether a comma can come here: after one to three digits, or exactly three after another comma.
+priv fn Number.is_grouped(n: Number) -> bool {
+    if n.digits.digits.is_empty() { return false }
+    if n.after_comma { return n.group == 3 }
+    n.group <= 3 && !n.digits.digits.replace("0", "").is_empty()
+}
+
+/// Whether the number is complete. Its value is then in `total`.
+priv fn Number.finish(mut n: Number) -> bool {
+    let fits = n.below.add(n.digits) && n.total.add(n.below)
+    n.problem = if n.after_point { .Point } else if n.after_comma && n.group != 3 { .Comma } else { .Other }
+    fits && n.problem == .Other
+}
+
+/// Adds `b` if it fits below the last digit: 20 and 7, but not 2 and 10.
+priv fn Decimal.add(mut a: Decimal, b: Decimal) -> bool {
+    if b.digits.is_empty() { return true }
+    if !a.digits.is_empty() {
+        let whole = b.digits.len().to_i64() + b.exponent
+        if a.exponent < whole { return false }
+        for _ in whole..a.exponent { a.digits.push("0") }
+    }
+    a.digits.push(b.digits)
+    a.exponent = b.exponent
+    true
+}
+
+priv fn Decimal.to_str(a: Decimal) -> str {
+    let out = a.digits.clone()
+    for _ in 0..a.exponent { out.push("0") }
+    if a.exponent >= 0 { return out }
+    let point = (a.digits.len().to_i64() + a.exponent).to_u64()
+    let end = a.digits.len()
+    let digits: [u8] = a.digits
+    while end > point && digits[end - 1] == '0' { end -= 1 }
+    if end == point { return a.digits[..point].clone() }
+    "${a.digits[..point]}.${a.digits[point..end]}"
+}
+
+/// A digit, or 10 and the zeros of a unit, or 10 and none for anything else.
+priv fn match_numeral(c: u32) -> (u64, i64) {
+    if c >= '0' && c <= '9' { return ((c - '0').to_u64(), 0) }
+    if c >= 0xFF10 && c <= 0xFF19 { return ((c - 0xFF10).to_u64(), 0) }
+    match c {
+        '〇' => (0, 0), '一' => (1, 0), '二' => (2, 0), '三' => (3, 0), '四' => (4, 0),
+        '五' => (5, 0), '六' => (6, 0), '七' => (7, 0), '八' => (8, 0), '九' => (9, 0),
+        '十' => (10, 1), '百' => (10, 2), '千' => (10, 3), '万' => (10, 4), '億' => (10, 8), '兆' => (10, 12),
+        _ => (10, 0),
+    }
+}
+
+/// `text` as digits, if it's one number.
+priv fn number_in(text: str) -> Option<str> {
+    let n = Number.new()
+    if n.add_text(text) && n.finish() { .Some(n.total.to_str()) } else { .None }
+}

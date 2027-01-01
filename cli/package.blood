@@ -1,0 +1,11 @@
+/// The `chinori` command.
+Package {
+    name: "chinori_cli"
+    version: "0.1.0"
+    entry: "chinori_cli.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "chinori", caps: [] }
+        Dep { name: "chinori_build", caps: [] }
+    ]
+}

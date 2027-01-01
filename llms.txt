@@ -1,0 +1,162 @@
+# chinori
+
+> Japanese morphological analysis in Blood: it splits text into words and finds their parts of speech, base forms and readings. It reads dictionaries made from IPADIC or SudachiDict, and also runs as a command line program and as a WebAssembly module for browsers and Node.
+
+This is about version 0.1.0, for Blood 0.0.30. The API and the dictionary file will change in later versions.
+
+**Add it** to `package.blood`. The library is in the folder `lib`, and needs no capabilities; the program below needs `.Fs` and `.Stdio` itself.
+
+```blood
+Package {
+    name: "app"
+    entry: "app.main"
+    caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "chinori", source: .Git { url: "https://github.com/rakutek/chinori.git", tag: "v0.1.0", path: "lib" }, caps: [] }
+    ]
+}
+```
+
+**Make a dictionary.** None is included, and nothing works without one. In a clone of chinori:
+
+```sh
+git clone --depth 1 https://github.com/lindera/mecab-ipadic
+blood build chinori_cli.main --release -o bin/chinori
+bin/chinori build mecab-ipadic ipadic.chinori
+```
+
+- IPADIC is from 2007, with 390,000 words, and makes a file of 18 MB. It splits as MeCab does.
+- SudachiDict has 1.6 million words and new versions every few months, and makes a file of 170 MB. It splits much as Sudachi does. Only with it are there normalized forms, `Mode.Middle`, and joined numbers and katakana. The README says which files it takes.
+- The source has to be in UTF-8. The library itself has no function that makes a dictionary.
+
+**Use it.** A whole program:
+
+```blood
+namespace app
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run()?; 0 } catch {
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("${path}: ${kind}"); 1 },
+            chinori.BadDictionary.NotADictionary => { std.sys.Stdio.eprintln("not a dictionary for this version"); 1 },
+            chinori.BadDictionary.Truncated | chinori.BadDictionary.Corrupt => { std.sys.Stdio.eprintln("a damaged dictionary"); 1 },
+            chinori.UnknownPartOfSpeech { part_of_speech } => { std.sys.Stdio.eprintln("no part of speech ${part_of_speech}"); 1 },
+            chinori.BadWord { line, reason } => { std.sys.Stdio.eprintln("line ${line}: ${reason}"); 1 },
+        }
+    }
+}
+
+priv fn run() needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, chinori.BadDictionary, chinori.UnknownPartOfSpeech, chinori.BadWord } {
+    let d = chinori.Dictionary.from_bytes(std.sys.Fs.read("ipadic.chinori")?)?
+
+    // `analyze` copies everything about each word.
+    for m in d.analyze("東京に住んだ", .{}) {
+        std.sys.Stdio.write_out("${m.surface} ${m.base_form} ${m.reading ?? "-"}\n")?
+    }
+
+    // `tokenize` only finds where the words are. Ask the dictionary for the rest, with the same text.
+    let text = "関西国際空港"
+    for t in d.tokenize(text, .{ mode: .Search }) {
+        std.sys.Stdio.write_out("${t.start}..${t.end} ${text[t.start..t.end]} ${d.part_of_speech(t)} ${d.reading(t, text) ?? "-"}\n")?
+    }
+
+    // Words of your own: one, or the text of a CSV with a surface, reading, part of speech and cost.
+    d.add_word(chinori.Word { surface: "ちのり丸", reading: "チノリマル" })?
+    d.add_words("血のり,チノリ,\"名詞,一般,*,*,*,*\",-5000\n海苔巻き丸,ノリマキマル\n")?
+
+    // Many texts in a row: this reuses its memory. It adds to `tokens`, so clear them each time.
+    let lattice = chinori.Lattice.new()
+    let tokens: Vec<chinori.Token> = []
+    for line in ["ちのり丸だ", "血のりと海苔巻き丸"] {
+        tokens.clear()
+        d.tokenize_into(line, .{}, mut lattice, mut tokens)
+        for t in tokens { std.sys.Stdio.write_out("${line[t.start..t.end]}/")? }
+        std.sys.Stdio.write_out("\n")?
+    }
+}
+```
+
+It prints:
+
+```text
+東京 東京 トウキョウ
+に に ニ
+住ん 住む スン
+だ だ ダ
+0..6 関西 名詞,固有名詞,地域,一般,*,* カンサイ
+6..12 国際 名詞,一般,*,*,*,* コクサイ
+12..18 空港 名詞,一般,*,*,*,* クウコウ
+ちのり丸/だ/
+血のり/と/海苔巻き丸/
+```
+
+**Options** are `mode` and `join`, and `.{}` is the default of both.
+
+- `.Normal`, the default: the likeliest words. With SudachiDict it's Sudachi's mode C.
+- `.Middle`: SudachiDict's mode B. With IPADIC it's the same as `.Normal`.
+- `.Search`: also splits long compounds, for a search index. With SudachiDict it's mode A.
+- `join: false` keeps numerals apart, and katakana around a guess. With IPADIC they are never joined.
+
+**A `Morpheme`** has `surface`, `part_of_speech`, `base_form`, `normalized_form`, `reading`, `pronunciation` and `origin` (`.Known`, `.Unknown`, `.Own` or `.Number`). **A `Token`** has `start`, `end` and `origin`. For the rest call `d.part_of_speech(t)`, or `base_form`, `normalized_form`, `reading` and `pronunciation` with `(t, text)`.
+
+**Easy to get wrong:**
+
+- `start` and `end` count bytes of UTF-8, not characters.
+- `reading` and `pronunciation` are `Option<str>`, and `.None` for a word the dictionary doesn't have (`.Unknown`).
+- Give a token only to the dictionary that found it, with the text it was found in.
+- `part_of_speech` is one string of six fields with commas between them: four of the part of speech, the type of the conjugation and its form. `*` is an empty field. IPADIC and SudachiDict name them differently.
+- White space is in no token, so the surfaces together can be shorter than the text.
+- A dictionary file is for the versions of chinori that write the same format. With another, `from_bytes` fails with `.NotADictionary`: make it again.
+- `add_word` and `add_words` change the dictionary, so a function that is given one to call them on takes it as `mut d: chinori.Dictionary`. Without a part of speech the word is a proper noun, and without a cost it's -10000, which wins against nearly everything.
+- In the CSV a part of speech is all six fields, in double quotes. If a line is wrong, `add_words` adds no word, and `BadWord` has the line, from 1, and the reason.
+- Load only dictionaries you trust. A dictionary's licence goes wherever the dictionary goes, and `d.notice()` returns it.
+
+**On the command line** it reads standard input and prints what MeCab does:
+
+```sh
+echo すもももももももものうち | bin/chinori -d ipadic.chinori -w
+```
+
+`-w` prints only the words and `-y` only the reading, `-m` is `.Middle`, `-s` is `.Search`, and `-u words.csv` adds words. Without `-d` it takes the dictionary that the environment variable `CHINORI_DICTIONARY` names.
+
+**In JavaScript.** There is no npm package. Build the module in a clone of chinori, and keep `chinori.js` beside your code:
+
+```sh
+blood build chinori_wasm.open --target wasm32-unknown-unknown --emit cdylib --release -o wasm/js/chinori.wasm
+```
+
+```js
+import { readFileSync } from "node:fs";
+import { Chinori } from "./wasm/js/chinori.js";
+
+const module = await WebAssembly.compile(readFileSync("wasm/js/chinori.wasm"));
+const c = new Chinori(module, readFileSync("ipadic.chinori"));
+for (const m of c.analyze("関西国際空港に着いた", { mode: "search" })) console.log(m.surface, m.baseForm, m.reading);
+c.addWord({ surface: "ちのり丸", reading: "チノリマル" });
+c.addWords("血のり,チノリ\n海苔巻き丸,ノリマキマル\n");
+c.close();
+```
+
+The modes are `"normal"`, `"middle"` and `"search"`, and `join` is an option too. A word has `surface`, `partOfSpeech`, `baseForm`, `normalizedForm`, `reading`, `pronunciation` and `origin`, with `null` for a reading there isn't. Mistakes are an `Error`; that of `addWords` has the number of the line as `line`. In a browser, `fetch` the two files in place of `readFileSync` and give the constructor a `Uint8Array`.
+
+## Docs
+
+- [README](https://raw.githubusercontent.com/rakutek/chinori/v0.1.0/README.md): how to make each dictionary, the comparisons with MeCab and Sudachi, the limits and the speed
+- [README in Japanese](https://raw.githubusercontent.com/rakutek/chinori/v0.1.0/README.ja.md): the same in Japanese
+- [Changelog](https://raw.githubusercontent.com/rakutek/chinori/v0.1.0/CHANGELOG.md): what each version has
+
+## Source
+
+- [token.blood](https://raw.githubusercontent.com/rakutek/chinori/v0.1.0/lib/token.blood): `Token`, `Morpheme`, `Origin`, `analyze` and the lookups
+- [tokenize.blood](https://raw.githubusercontent.com/rakutek/chinori/v0.1.0/lib/tokenize.blood): `Options`, `Mode`, `Lattice`, `tokenize` and `tokenize_into`
+- [dictionary.blood](https://raw.githubusercontent.com/rakutek/chinori/v0.1.0/lib/dictionary.blood): `Dictionary.from_bytes`, `BadDictionary` and `notice`
+- [words.blood](https://raw.githubusercontent.com/rakutek/chinori/v0.1.0/lib/words.blood): `Word`, `add_word`, `add_words` and their errors
+- [chinori.js](https://raw.githubusercontent.com/rakutek/chinori/v0.1.0/wasm/js/chinori.js): the JavaScript API, with its types in comments
+
+## Optional
+
+- [main.blood](https://raw.githubusercontent.com/rakutek/chinori/v0.1.0/cli/main.blood): the command line program, as a longer example
+- [build.blood](https://raw.githubusercontent.com/rakutek/chinori/v0.1.0/build/build.blood): how a dictionary is compiled
+- [format.blood](https://raw.githubusercontent.com/rakutek/chinori/v0.1.0/lib/format.blood): the dictionary file
+- [Third-party notices](https://raw.githubusercontent.com/rakutek/chinori/v0.1.0/THIRD_PARTY_NOTICES.md): whose work parts of it come from, and what to pass on with it

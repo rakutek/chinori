@@ -1,0 +1,19 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/bin/
+/ipadic/
+/mecab-dic/
+*.chinori
+*.wasm
+__pycache__/
+# Copied there by `npm pack`.
+/wasm/js/LICENSE
+/wasm/js/LICENSES/
+/wasm/js/THIRD_PARTY_NOTICES.md
+*.tgz
